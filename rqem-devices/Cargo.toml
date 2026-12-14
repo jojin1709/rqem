@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "RQEM devices: 16550 UART, PIT, 8259 PIC, CMOS, PS/2, PCI host bridge, VirtIO queues/blk"
 
 [dependencies]

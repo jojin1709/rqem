@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "RQEM native Windows GUI: winit window + softbuffer presentation of the shared framebuffer, PS/2 input forwarding"
 
 [dependencies]
