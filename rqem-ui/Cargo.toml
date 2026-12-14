@@ -8,12 +8,11 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "RQEM native Windows GUI: winit window + softbuffer presentation of the shared framebuffer, PS/2 input forwarding"
+description = "RQEM native Windows GUI: eframe/egui workstation launcher and live VGA display with PS/2 input forwarding"
 
 [dependencies]
 rqem-devices.workspace = true
-winit = "=0.29.15"
-softbuffer = "0.4"
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 rfd = "0.15"
 
 [lints]

@@ -525,55 +525,57 @@ async fn main() -> ExitCode {
         let cancel_bg = Arc::clone(&cancel_handle);
         let vcpu_bg = Arc::clone(&vcpu_join);
         let slirp_bg = Arc::clone(&slirp_join);
+        let (whpx_ok, _) = whpx_available();
+        let accel_label = if whpx_ok {
+            "Windows Hypervisor Platform (WHPX)".to_string()
+        } else {
+            "TCG Interpreter (Software)".to_string()
+        };
         let launcher_thread = std::thread::spawn(move || {
-            let Ok(vm) = rx.recv() else { return };
-            let cfg2 = RunConfig {
-                disk: vm.disk,
-                cdrom: vm.cdrom,
-                memory_mib: vm.memory_mib,
-                net: if vm.net { "user".into() } else { "none".into() },
-                audio: vm.audio,
-                ..Default::default()
-            };
-            let built = build_machine(&cfg2, &gui_waiter, &stop_bg).and_then(|bm| {
-                let BuiltMachine {
-                    machine,
-                    serial_input,
-                    entry,
-                    slirp_join: s_join,
-                } = bm;
-                *slirp_bg.lock().unwrap() = s_join;
-                let mut backend = pick_backend(&cfg2.accel)?;
-                eprintln!("[rqem] backend: {}", backend.name());
-                cancel_bg.store(backend.cancel_handle(), Ordering::Relaxed);
-                let queue = Arc::clone(&serial_input);
-                std::thread::spawn(move || {
-                    use std::io::Read;
-                    let mut stdin = io::stdin().lock();
-                    let mut buf = [0u8; 256];
-                    loop {
-                        match stdin.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                queue.lock().unwrap().extend(buf[..n].iter().copied());
-                            }
-                        }
-                    }
-                });
-                let opts = RunOptions {
-                    entry,
-                    stop: Arc::clone(&stop_bg),
+            while let Ok(vm) = rx.recv() {
+                stop_bg.store(false, Ordering::Relaxed);
+                let cfg2 = RunConfig {
+                    disk: vm.disk,
+                    cdrom: vm.cdrom,
+                    memory_mib: vm.memory_mib,
+                    net: if vm.net { "user".into() } else { "none".into() },
+                    audio: vm.audio,
                     ..Default::default()
                 };
-                let join = handle.spawn_blocking(move || {
-                    let mut machine = machine;
-                    backend.run(&mut machine, &opts)
+                let built = build_machine(&cfg2, &gui_waiter, &stop_bg).and_then(|bm| {
+                    let BuiltMachine {
+                        machine,
+                        serial_input: _,
+                        entry,
+                        slirp_join: s_join,
+                    } = bm;
+                    *slirp_bg.lock().unwrap() = s_join;
+                    let mut backend = pick_backend(&cfg2.accel)?;
+                    eprintln!("[rqem] backend: {}", backend.name());
+                    cancel_bg.store(backend.cancel_handle(), Ordering::Relaxed);
+                    let opts = RunOptions {
+                        entry,
+                        stop: Arc::clone(&stop_bg),
+                        ..Default::default()
+                    };
+                    let join = handle.spawn_blocking(move || {
+                        let mut machine = machine;
+                        backend.run(&mut machine, &opts)
+                    });
+                    *vcpu_bg.lock().unwrap() = Some(join);
+                    Ok(())
                 });
-                *vcpu_bg.lock().unwrap() = Some(join);
-                Ok(())
-            });
-            if let Err(e) = built {
-                eprintln!("[rqem] launcher VM failed to start: {e}");
+                if let Err(e) = built {
+                    eprintln!("[rqem] launcher VM failed to start: {e}");
+                }
+                let vcpu_handle = vcpu_bg.lock().unwrap().take();
+                if let Some(j) = vcpu_handle {
+                    let _ = handle.block_on(j);
+                }
+                let slirp_handle = slirp_bg.lock().unwrap().take();
+                if let Some(j) = slirp_handle {
+                    let _ = j.join();
+                }
             }
         });
         rqem_ui::run_gui(
@@ -581,6 +583,8 @@ async fn main() -> ExitCode {
             rqem_ui::GuiMode::Launcher {
                 defaults: rqem_ui::LauncherDefaults::default(),
                 tx,
+                stop_vm: Arc::clone(&stop),
+                accel_label,
             },
         );
         stop.store(true, Ordering::Relaxed);
@@ -598,7 +602,7 @@ async fn main() -> ExitCode {
         if let Some(j) = slirp_handle {
             let _ = j.join();
         }
-        return ExitCode::SUCCESS;
+        std::process::exit(0);
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -637,22 +641,7 @@ async fn main() -> ExitCode {
     let cancel_handle = backend.cancel_handle();
 
     if !cfg.nographic {
-        // GUI mode: vCPU on a blocking thread, std stdin pump thread,
-        // winit event loop on this (main) thread until the window closes.
-        let queue = Arc::clone(&serial_input);
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut stdin = io::stdin().lock();
-            let mut buf = [0u8; 256];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        queue.lock().unwrap().extend(buf[..n].iter().copied());
-                    }
-                }
-            }
-        });
+        // GUI mode: vCPU on a blocking thread, eframe event loop on main thread.
         let run_join = tokio::task::spawn_blocking(move || {
             let mut machine = machine;
             backend.run(&mut machine, &opts)
@@ -666,7 +655,7 @@ async fn main() -> ExitCode {
         if let Some(j) = slirp_join {
             let _ = j.join();
         }
-        return ExitCode::SUCCESS;
+        std::process::exit(0);
     }
 
     // stdin -> serial RX queue (never blocks the vCPU thread).
