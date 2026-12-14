@@ -1,0 +1,6 @@
+RQEM (Rust Quick Emulator) — Quick Notice
+
+- License: GNU General Public License v2.0 or later (see LICENSE).
+- Privacy: RQEM is 100% local-only and collects zero telemetry or analytics (see PRIVACY.md).
+- Terms: You are responsible for any guest OS / disk images you run; software is provided AS IS without warranty (see TERMS.md).
+- System Note: Hardware acceleration uses Windows Hypervisor Platform (WHPX) if enabled in Windows Features, with a built-in software TCG fallback when unavailable.

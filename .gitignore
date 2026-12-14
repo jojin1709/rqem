@@ -17,3 +17,4 @@
 !firmware/bios-256k.bin
 !firmware/vgabios-stdvga.bin
 !firmware/edk2-x86_64-code.fd
+dist/

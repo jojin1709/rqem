@@ -49,8 +49,8 @@
 
 ### GUI (Recommended)
 
-1. Download and extract the release zip from **[GitHub Releases](https://github.com/jojin1709/rqem/releases/latest)** (or build with `cargo build --release -p rqem-cli`).
-2. Double-click **`rqem.exe`** — the dark-mode VM Launcher opens.
+1. Download **`RQEM-Setup.exe`** (installer — includes Start Menu/Desktop shortcuts & optional `PATH` setup) or **`rqem-<version>-windows-x86_64.zip`** (portable) from **[GitHub Releases](https://github.com/jojin1709/rqem/releases/latest)** (or build with `cargo build --release -p rqem-cli`).
+2. Launch **`RQEM`** (or double-click `rqem.exe`) — the dark-mode VM Launcher opens.
 3. Pick or drag-and-drop a `.qcow2`/`.raw` disk and/or `.iso`, choose RAM, leave Networking/Audio on, and click **START VIRTUAL MACHINE**.
 4. Close the window to shut down cleanly.
 
@@ -160,7 +160,7 @@ RQEM stands on the shoulders of open source — see [`THIRD_PARTY_NOTICES.md`](T
 RQEM is free software licensed under the **GNU General Public License v2.0 or later** ([`LICENSE`](LICENSE)).  
 Anyone who redistributes, modifies, or builds upon RQEM must keep it open source under the same license and **preserve the author's copyright notices**.
 
-- [`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+- [`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md)
 
 <p align="center">
   <sub>Developed by <strong>JOJIN JOHN</strong> · © 2026 Jojin John · GPL-2.0-or-later</sub>

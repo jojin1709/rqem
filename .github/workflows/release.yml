@@ -78,10 +78,27 @@ jobs:
           Copy-Item "README.md" "$stage\README.md"
           Copy-Item "LICENSE" "$stage\LICENSE"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$stage\THIRD_PARTY_NOTICES.md"
+          Copy-Item "PRIVACY.md" "$stage\PRIVACY.md"
+          Copy-Item "TERMS.md" "$stage\TERMS.md"
           Compress-Archive -Path "$stage\*" -DestinationPath "rqem-$tag-windows-x86_64.zip"
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = $tag.TrimStart('v')
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc -ErrorAction Stop).Source
+          }
+          & $iscc "/DMyAppVersion=$ver" "installer\rqem.iss"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          files: rqem-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+          files: |
+            rqem-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+            dist/RQEM-Setup.exe
           generate_release_notes: true
