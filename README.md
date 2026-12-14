@@ -22,6 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/jojin1709/rqem/releases/latest">Download</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/jojin1709/rqem/issues">Issues</a> ·
   <a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a> ·
   <a href="LICENSE">License</a>
@@ -160,7 +161,7 @@ RQEM stands on the shoulders of open source — see [`THIRD_PARTY_NOTICES.md`](T
 RQEM is free software licensed under the **GNU General Public License v2.0 or later** ([`LICENSE`](LICENSE)).  
 Anyone who redistributes, modifies, or builds upon RQEM must keep it open source under the same license and **preserve the author's copyright notices**.
 
-- [`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md)
+- [`LICENSE`](LICENSE) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [`PRIVACY.md`](PRIVACY.md) · [`TERMS.md`](TERMS.md) · [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)
 
 <p align="center">
   <sub>Developed by <strong>JOJIN JOHN</strong> · © 2026 Jojin John · GPL-2.0-or-later</sub>
