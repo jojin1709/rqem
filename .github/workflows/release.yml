@@ -15,6 +15,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
       - name: Check formatting
@@ -26,13 +28,38 @@ jobs:
 
   release:
     name: Release (windows-latest)
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: test
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            git fetch --tags --force
+            $latest = git tag -l "v*.*.*" --sort=-v:refname | Select-Object -First 1
+            if ($latest -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $major = [int]$Matches[1]
+              $minor = [int]$Matches[2]
+              $patch = [int]$Matches[3] + 1
+              $tag = "v$major.$minor.$patch"
+            } else {
+              $tag = "v0.1.1"
+            }
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag $tag
+            git push origin $tag
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo build
@@ -42,7 +69,7 @@ jobs:
       - name: Bundle release zip
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = "${{ steps.meta.outputs.tag }}"
           $stage = "rqem-bundle"
           New-Item -ItemType Directory -Force -Path "$stage\firmware" | Out-Null
           Copy-Item "target\release\rqem.exe" "$stage\rqem.exe"
@@ -55,5 +82,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: rqem-${{ github.ref_name }}-windows-x86_64.zip
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: rqem-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
           generate_release_notes: true
