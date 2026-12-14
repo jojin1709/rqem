@@ -197,16 +197,11 @@ pub struct LinuxEntry {
     pub gdt_limit: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum EntryPoint {
+    #[default]
     BiosReset,
     Linux(LinuxEntry),
-}
-
-impl Default for EntryPoint {
-    fn default() -> Self {
-        EntryPoint::BiosReset
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,7 +365,7 @@ mod tests {
         let setup_size = 5 * 512;
         let mut img = vec![0u8; setup_size];
         img[0x1F1] = 4;
-        wr_u32(&mut img, 0x1F4, ((payload.len() + 15) / 16) as u32);
+        wr_u32(&mut img, 0x1F4, payload.len().div_ceil(16) as u32);
         img[0x202..0x206].copy_from_slice(b"HdrS");
         wr_u16(&mut img, 0x206, 0x0213);
         img[0x211] = 0x01; // LOADED_HIGH

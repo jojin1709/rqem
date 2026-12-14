@@ -27,6 +27,9 @@ pub const VIRTIO_BLK_S_IOERR: u8 = 1;
 pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 pub const SECTOR_SIZE: u64 = 512;
+/// Maximum single descriptor length accepted from a guest (16 MiB) to prevent
+/// guest-triggered host OOM.
+pub const MAX_DESC_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtioDesc {
@@ -195,10 +198,12 @@ impl VirtioBlk {
         let sector = mem.read_uint(hdr_addr + 8, 8).unwrap_or(0);
         // Status is the last byte of the last descriptor.
         let last = chain[chain.len() - 1].1;
-        let status_addr = last.addr + last.len as u64 - 1;
         if last.len == 0 {
             return VIRTIO_BLK_S_IOERR;
         }
+        let Some(status_addr) = last.addr.checked_add(last.len as u64 - 1) else {
+            return VIRTIO_BLK_S_IOERR;
+        };
 
         let write_status = |mem: &mut GuestMemory, s: u8| {
             let _ = mem.write_uint(status_addr, 1, s as u64);
@@ -211,13 +216,22 @@ impl VirtioBlk {
                     // between header and status.
                     let mut done = 0u64;
                     for (_, desc) in &chain[1..chain.len() - 1] {
+                        if desc.len > MAX_DESC_LEN {
+                            return Err(VIRTIO_BLK_S_IOERR);
+                        }
+                        let off = sector
+                            .checked_mul(SECTOR_SIZE)
+                            .and_then(|b| b.checked_add(done))
+                            .ok_or(VIRTIO_BLK_S_IOERR)?;
                         let mut buf = vec![0u8; desc.len as usize];
                         self.backend
-                            .read_at(sector * SECTOR_SIZE + done, &mut buf)
+                            .read_at(off, &mut buf)
                             .map_err(|_| VIRTIO_BLK_S_IOERR)?;
                         mem.write_bytes(desc.addr, &buf)
                             .map_err(|_| VIRTIO_BLK_S_IOERR)?;
-                        done += desc.len as u64;
+                        done = done
+                            .checked_add(desc.len as u64)
+                            .ok_or(VIRTIO_BLK_S_IOERR)?;
                     }
                     Ok(())
                 }
@@ -227,13 +241,22 @@ impl VirtioBlk {
                     }
                     let mut done = 0u64;
                     for (_, desc) in &chain[1..chain.len() - 1] {
+                        if desc.len > MAX_DESC_LEN {
+                            return Err(VIRTIO_BLK_S_IOERR);
+                        }
+                        let off = sector
+                            .checked_mul(SECTOR_SIZE)
+                            .and_then(|b| b.checked_add(done))
+                            .ok_or(VIRTIO_BLK_S_IOERR)?;
                         let mut buf = vec![0u8; desc.len as usize];
                         mem.read_bytes(desc.addr, &mut buf)
                             .map_err(|_| VIRTIO_BLK_S_IOERR)?;
                         self.backend
-                            .write_at(sector * SECTOR_SIZE + done, &buf)
+                            .write_at(off, &buf)
                             .map_err(|_| VIRTIO_BLK_S_IOERR)?;
-                        done += desc.len as u64;
+                        done = done
+                            .checked_add(desc.len as u64)
+                            .ok_or(VIRTIO_BLK_S_IOERR)?;
                     }
                     Ok(())
                 }
@@ -243,6 +266,9 @@ impl VirtioBlk {
                     // to each descriptor's length).
                     let mut remaining = self.serial.as_bytes();
                     for (_, desc) in &chain[1..chain.len() - 1] {
+                        if desc.len > MAX_DESC_LEN {
+                            return Err(VIRTIO_BLK_S_IOERR);
+                        }
                         let mut buf = vec![0u8; desc.len as usize];
                         let n = remaining.len().min(desc.len as usize);
                         buf[..n].copy_from_slice(&remaining[..n]);
@@ -260,7 +286,7 @@ impl VirtioBlk {
             Ok(()) => VIRTIO_BLK_S_OK,
             Err(e) => e,
         };
-        let _ = BlockError::Io(std::io::Error::new(std::io::ErrorKind::Other, "unused"));
+        let _ = BlockError::Io(std::io::Error::other("unused"));
         write_status(mem, status);
         status
     }
@@ -310,6 +336,9 @@ pub struct VirtioBlkPci {
     queue_avail: u64,
     queue_used: u64,
     queue: Option<VirtioQueue>,
+    msix_config: u16,
+    device_status: u8,
+    queue_msix_vector: u16,
     isr_pending: u8,
     irq_line: u8,
 }
@@ -328,6 +357,9 @@ impl VirtioBlkPci {
             queue_avail: 0,
             queue_used: 0,
             queue: None,
+            msix_config: 0xFFFF,
+            device_status: 0,
+            queue_msix_vector: 0xFFFF,
             isr_pending: 0,
             irq_line: 10,
         }
@@ -387,16 +419,20 @@ impl VirtioBlkPci {
             0x04 => self.feature_word(),
             0x08 => self.driver_feature_select,
             0x0C => self.driver_feature_word(),
-            0x10 => {
-                // queue_select u16 @0x10, queue_size u16 @0x12 (packed dword)
-                ((self.queue_size() as u32) << 16) | self.queue_select as u32
+            // 0x10: msix_config (u16), 0x12: num_queues (u16 = 1)
+            0x10 => (1u32 << 16) | (self.msix_config as u32),
+            // 0x14: device_status (u8), 0x15: config_generation (u8 = 0), 0x16: queue_select (u16)
+            0x14 => ((self.queue_select as u32) << 16) | (self.device_status as u32),
+            // 0x18: queue_size (u16), 0x1A: queue_msix_vector (u16)
+            0x18 => ((self.queue_msix_vector as u32) << 16) | (self.queue_size() as u32),
+            // 0x1C: queue_enable (u16), 0x1E: queue_notify_off (u16 = 0)
+            0x1C => {
+                if self.queue.is_some() && self.queue_select == 0 {
+                    1
+                } else {
+                    0
+                }
             }
-            0x14 => {
-                // queue_msix_vector @0x14, queue_enable @0x16
-                let en: u32 = if self.queue.is_some() { 1 } else { 0 };
-                (en << 16) | 0
-            }
-            0x18 => VIRTIO_PCI_NOTIFY_MULTIPLIER, // queue_notify_off (u16 lane used)
             0x20 => self.queue_desc as u32,
             0x24 => (self.queue_desc >> 32) as u32,
             0x28 => self.queue_avail as u32,
@@ -410,45 +446,6 @@ impl VirtioBlkPci {
     }
 
     fn common_write(&mut self, off: u64, size: u8, val: u64) {
-        // u16 queue fields first (exact offsets; the masked match below
-        // would collapse 0x12/0x16 into the 0x10/0x14 dword arms).
-        match off {
-            0x10 => {
-                self.queue_select = val as u16;
-                if size == 4 && self.queue.is_none() {
-                    // Dword write spans queue_select + queue_size.
-                    self.queue_size_cfg = ((val >> 16) as u16).min(128);
-                }
-                return;
-            }
-            0x12 => {
-                if self.queue.is_none() {
-                    self.queue_size_cfg = (val as u16).min(128);
-                }
-                return;
-            }
-            0x14 => return, // queue_msix_vector: stored by guest, unused (INTx)
-            0x16 => {
-                let enable = val & 1 != 0;
-                if enable && self.queue_select == 0 {
-                    let sz = if self.queue_size_cfg != 0 {
-                        self.queue_size_cfg
-                    } else {
-                        128
-                    };
-                    self.queue = Some(VirtioQueue::new(
-                        sz,
-                        self.queue_desc,
-                        self.queue_avail,
-                        self.queue_used,
-                    ));
-                } else if !enable {
-                    self.queue = None;
-                }
-                return;
-            }
-            _ => {}
-        }
         let lane = (off & 3) as u32 * 8;
         let mask32 = (lane_mask(size) as u32) << lane;
         let v32 = (val as u32) << lane;
@@ -460,9 +457,6 @@ impl VirtioBlkPci {
             0x0C => {
                 // driver_feature: two u32 halves selected by select reg
                 if self.driver_feature_select == 0 {
-                    self.driver_features =
-                        (self.driver_features & !0xFFFF_FFFFu64) | merge(0, mask32, v32) as u64;
-                    // Preserve proper lane merge on the low half:
                     let cur = self.driver_features as u32;
                     self.driver_features =
                         (self.driver_features & !0xFFFF_FFFFu64) | merge(cur, mask32, v32) as u64;
@@ -473,50 +467,59 @@ impl VirtioBlkPci {
                 }
             }
             0x10 => {
-                let word = merge(
-                    ((self.queue_size_cfg as u32) << 16) | self.queue_select as u32,
-                    mask32,
-                    v32,
-                );
-                self.queue_select = word as u16;
-                if lane == 0 && size >= 2 {
-                    // Guest writes queue_size in the high half.
-                    let qs = (word >> 16) as u16;
-                    if self.queue.is_none() {
-                        self.queue_size_cfg = qs.min(128);
+                if mask32 & 0xFFFF != 0 {
+                    self.msix_config = merge(self.msix_config as u32, mask32 & 0xFFFF, v32) as u16;
+                }
+            }
+            0x14 => {
+                if mask32 & 0xFF != 0 {
+                    self.device_status = (v32 & 0xFF) as u8;
+                    if self.device_status == 0 {
+                        // VirtIO 1.0 reset
+                        self.driver_features = 0;
+                        self.queue = None;
+                        self.queue_size_cfg = 0;
+                        self.isr_pending = 0;
+                    }
+                }
+                if mask32 & 0xFFFF_0000 != 0 {
+                    self.queue_select =
+                        (merge((self.queue_select as u32) << 16, mask32, v32) >> 16) as u16;
+                }
+            }
+            0x18 => {
+                if mask32 & 0xFFFF != 0 && self.queue.is_none() && self.queue_select == 0 {
+                    let qs = merge(self.queue_size_cfg as u32, mask32 & 0xFFFF, v32) as u16;
+                    self.queue_size_cfg = qs.min(128);
+                }
+                if mask32 & 0xFFFF_0000 != 0 {
+                    self.queue_msix_vector =
+                        (merge((self.queue_msix_vector as u32) << 16, mask32, v32) >> 16) as u16;
+                }
+            }
+            0x1C => {
+                if mask32 & 0xFFFF != 0 {
+                    let enable = (v32 & 0x1) != 0;
+                    if enable && self.queue_select == 0 {
+                        let sz = if self.queue_size_cfg != 0 {
+                            self.queue_size_cfg
+                        } else {
+                            128
+                        };
+                        self.queue = Some(VirtioQueue::new(
+                            sz,
+                            self.queue_desc,
+                            self.queue_avail,
+                            self.queue_used,
+                        ));
+                    } else if !enable {
+                        self.queue = None;
                     }
                 }
             }
-            0x12 => {
-                if self.queue.is_none() {
-                    self.queue_size_cfg = (v32 >> lane) as u16;
-                    self.queue_size_cfg = self.queue_size_cfg.min(128);
-                }
-            }
-            0x16 => {
-                let enable = (v32 >> lane) & 0x1 != 0;
-                if enable && self.queue_select == 0 {
-                    let sz = if self.queue_size_cfg != 0 {
-                        self.queue_size_cfg
-                    } else {
-                        128
-                    };
-                    self.queue = Some(VirtioQueue::new(
-                        sz,
-                        self.queue_desc,
-                        self.queue_avail,
-                        self.queue_used,
-                    ));
-                } else if !enable {
-                    self.queue = None;
-                }
-            }
-            0x20 => self.queue_desc = merge_u64(self.queue_desc, off, size, val),
-            0x24 => self.queue_desc = merge_u64(self.queue_desc, off, size, val),
-            0x28 => self.queue_avail = merge_u64(self.queue_avail, off, size, val),
-            0x2C => self.queue_avail = merge_u64(self.queue_avail, off, size, val),
-            0x30 => self.queue_used = merge_u64(self.queue_used, off, size, val),
-            0x34 => self.queue_used = merge_u64(self.queue_used, off, size, val),
+            0x20 | 0x24 => self.queue_desc = merge_u64(self.queue_desc, off, size, val),
+            0x28 | 0x2C => self.queue_avail = merge_u64(self.queue_avail, off, size, val),
+            0x30 | 0x34 => self.queue_used = merge_u64(self.queue_used, off, size, val),
             _ => {}
         }
     }
@@ -561,8 +564,8 @@ impl rqem_core::MmioDevice for VirtioBlkPci {
                     0
                 } else {
                     let mut tmp = [0u8; 8];
-                    let n = (size as usize).min(8);
-                    tmp[..n].copy_from_slice(&cfg[i..(i + n).min(cfg.len())]);
+                    let n = (size as usize).min(8).min(cfg.len() - i);
+                    tmp[..n].copy_from_slice(&cfg[i..i + n]);
                     u64::from_le_bytes(tmp)
                 }
             }
@@ -619,6 +622,9 @@ pub struct VirtioNetPci {
     q_desc: [u64; 2],
     q_avail: [u64; 2],
     q_used: [u64; 2],
+    msix_config: u16,
+    device_status: u8,
+    q_msix_vector: [u16; 2],
     isr_pending: u8,
     irq_line: u8,
 }
@@ -639,6 +645,9 @@ impl VirtioNetPci {
             q_desc: [0; 2],
             q_avail: [0; 2],
             q_used: [0; 2],
+            msix_config: 0xFFFF,
+            device_status: 0,
+            q_msix_vector: [0xFFFF; 2],
             isr_pending: 0,
             irq_line: 11,
         }
@@ -678,22 +687,31 @@ impl VirtioNetPci {
     }
 
     fn common_read(&self, off: u64, size: u8) -> u64 {
+        let q = self.queue_select as usize;
         let word: u32 = match off & !3 {
             0x00 => self.feature_select,
             0x04 => self.feature_word(),
             0x08 => self.driver_feature_select,
             0x0C => self.driver_feature_word(),
-            0x10 => ((self.queue_size() as u32) << 16) | self.queue_select as u32,
-            0x14 => {
-                let en: u32 =
-                    if self.queue_select < 2 && self.queues[self.queue_select as usize].is_some() {
-                        1
-                    } else {
-                        0
-                    };
-                en << 16
+            // 0x10: msix_config (u16), 0x12: num_queues (u16 = 2)
+            0x10 => (2u32 << 16) | (self.msix_config as u32),
+            // 0x14: device_status (u8), 0x15: config_generation (u8 = 0), 0x16: queue_select (u16)
+            0x14 => ((self.queue_select as u32) << 16) | (self.device_status as u32),
+            // 0x18: queue_size (u16), 0x1A: queue_msix_vector (u16)
+            0x18 => {
+                let vec = if q < 2 { self.q_msix_vector[q] } else { 0xFFFF };
+                ((vec as u32) << 16) | (self.queue_size() as u32)
             }
-            0x18 => VIRTIO_PCI_NOTIFY_MULTIPLIER,
+            // 0x1C: queue_enable (u16), 0x1E: queue_notify_off (u16 = queue_select)
+            0x1C => {
+                let en: u32 = if q < 2 && self.queues[q].is_some() {
+                    1
+                } else {
+                    0
+                };
+                let notify_off: u32 = if q < 2 { q as u32 } else { 0 };
+                (notify_off << 16) | en
+            }
             0x20 => self.q_field(self.q_desc) as u32,
             0x24 => (self.q_field(self.q_desc) >> 32) as u32,
             0x28 => self.q_field(self.q_avail) as u32,
@@ -716,49 +734,6 @@ impl VirtioNetPci {
     }
 
     fn common_write(&mut self, off: u64, size: u8, val: u64) {
-        match off {
-            0x10 => {
-                self.queue_select = val as u16;
-                if size == 4
-                    && (self.queue_select as usize) < 2
-                    && self.queues[self.queue_select as usize].is_none()
-                {
-                    self.q_size_cfg[self.queue_select as usize] = ((val >> 16) as u16).min(128);
-                }
-                return;
-            }
-            0x12 => {
-                let q = self.queue_select as usize;
-                if q < 2 && self.queues[q].is_none() {
-                    self.q_size_cfg[q] = (val as u16).min(128);
-                }
-                return;
-            }
-            0x14 => return,
-            0x16 => {
-                let q = self.queue_select as usize;
-                if q >= 2 {
-                    return;
-                }
-                if val & 1 != 0 {
-                    let sz = if self.q_size_cfg[q] != 0 {
-                        self.q_size_cfg[q]
-                    } else {
-                        128
-                    };
-                    self.queues[q] = Some(VirtioQueue::new(
-                        sz,
-                        self.q_desc[q],
-                        self.q_avail[q],
-                        self.q_used[q],
-                    ));
-                } else {
-                    self.queues[q] = None;
-                }
-                return;
-            }
-            _ => {}
-        }
         let lane = (off & 3) as u32 * 8;
         let mask32 = (lane_mask(size) as u32) << lane;
         let v32 = (val as u32) << lane;
@@ -775,6 +750,58 @@ impl VirtioNetPci {
                     let cur = (self.driver_features >> 32) as u32;
                     self.driver_features = (self.driver_features & 0xFFFF_FFFFu64)
                         | ((merge(cur, mask32, v32) as u64) << 32);
+                }
+            }
+            0x10 => {
+                if mask32 & 0xFFFF != 0 {
+                    self.msix_config = merge(self.msix_config as u32, mask32 & 0xFFFF, v32) as u16;
+                }
+            }
+            0x14 => {
+                if mask32 & 0xFF != 0 {
+                    self.device_status = (v32 & 0xFF) as u8;
+                    if self.device_status == 0 {
+                        // VirtIO 1.0 reset
+                        self.driver_features = 0;
+                        self.queues = [None, None];
+                        self.q_size_cfg = [0; 2];
+                        self.isr_pending = 0;
+                    }
+                }
+                if mask32 & 0xFFFF_0000 != 0 {
+                    self.queue_select =
+                        (merge((self.queue_select as u32) << 16, mask32, v32) >> 16) as u16;
+                }
+            }
+            0x18 => {
+                let q = self.queue_select as usize;
+                if mask32 & 0xFFFF != 0 && q < 2 && self.queues[q].is_none() {
+                    let qs = merge(self.q_size_cfg[q] as u32, mask32 & 0xFFFF, v32) as u16;
+                    self.q_size_cfg[q] = qs.min(128);
+                }
+                if mask32 & 0xFFFF_0000 != 0 && q < 2 {
+                    self.q_msix_vector[q] =
+                        (merge((self.q_msix_vector[q] as u32) << 16, mask32, v32) >> 16) as u16;
+                }
+            }
+            0x1C => {
+                let q = self.queue_select as usize;
+                if mask32 & 0xFFFF != 0 && q < 2 {
+                    if (v32 & 0x1) != 0 {
+                        let sz = if self.q_size_cfg[q] != 0 {
+                            self.q_size_cfg[q]
+                        } else {
+                            128
+                        };
+                        self.queues[q] = Some(VirtioQueue::new(
+                            sz,
+                            self.q_desc[q],
+                            self.q_avail[q],
+                            self.q_used[q],
+                        ));
+                    } else {
+                        self.queues[q] = None;
+                    }
                 }
             }
             0x20 | 0x24 => {
@@ -811,34 +838,21 @@ impl VirtioNetPci {
             if chain.is_empty() {
                 continue;
             }
-            // Gather descriptor bytes.
             let mut all: Vec<u8> = Vec::new();
+            let mut oversized = false;
             for (_, d) in &chain {
+                if d.len > MAX_DESC_LEN
+                    || all.len().saturating_add(d.len as usize) > MAX_DESC_LEN as usize
+                {
+                    oversized = true;
+                    break;
+                }
                 let mut buf = vec![0u8; d.len as usize];
                 if ctx.mem.read_bytes(d.addr, &mut buf).is_ok() {
                     all.extend_from_slice(&buf);
                 }
-                let _ = d;
             }
-            let frame: Vec<u8> = if chain.len() > 1 {
-                // First descriptors are the net header; packet follows.
-                // (Header descs total >= 12 bytes in practice; strip 12
-                // from the concatenated stream's first-descriptor span by
-                // re-gathering from desc 1 onwards.)
-                let mut pkt = Vec::new();
-                let mut skip = 12usize;
-                for (_, d) in &chain {
-                    let mut buf = vec![0u8; d.len as usize];
-                    let _ = ctx.mem.read_bytes(d.addr, &mut buf);
-                    if skip >= buf.len() {
-                        skip -= buf.len();
-                        continue;
-                    }
-                    pkt.extend_from_slice(&buf[skip..]);
-                    skip = 0;
-                }
-                pkt
-            } else if all.len() > 12 {
+            let frame: Vec<u8> = if !oversized && all.len() > 12 {
                 all[12..].to_vec()
             } else {
                 Vec::new()
@@ -863,10 +877,7 @@ impl VirtioNetPci {
             return;
         };
         let mut delivered = 0u16;
-        loop {
-            let Some(frame) = self.handle.guest_receive() else {
-                break;
-            };
+        while let Some(frame) = self.handle.guest_receive() {
             let heads = queue.available_heads(ctx.mem);
             let Some(&head) = heads.first() else {
                 // No guest buffer available: put the frame back.
@@ -942,8 +953,8 @@ impl rqem_core::MmioDevice for VirtioNetPci {
                     0
                 } else {
                     let mut tmp = [0u8; 8];
-                    let n = (size as usize).min(8);
-                    tmp[..n].copy_from_slice(&cfg[i..(i + n).min(cfg.len())]);
+                    let n = (size as usize).min(8).min(cfg.len() - i);
+                    tmp[..n].copy_from_slice(&cfg[i..i + n]);
                     u64::from_le_bytes(tmp)
                 }
             }
@@ -1071,12 +1082,12 @@ mod tests {
         // TX desc@0x2000 avail@0x2100 used@0x2200.
         let setup_q =
             |dev: &mut VirtioNetPci, ctx: &mut BusCtx, q: u64, desc: u64, avail: u64, used: u64| {
-                wr(dev, ctx, 0x10, 2, q);
-                wr(dev, ctx, 0x12, 2, 128);
+                wr(dev, ctx, 0x16, 2, q);
+                wr(dev, ctx, 0x18, 2, 128);
                 wr(dev, ctx, 0x20, 8, desc);
                 wr(dev, ctx, 0x28, 8, avail);
                 wr(dev, ctx, 0x30, 8, used);
-                wr(dev, ctx, 0x16, 2, 1);
+                wr(dev, ctx, 0x1C, 2, 1);
             };
         setup_q(&mut dev, &mut ctx, 0, 0x1000, 0x1100, 0x1200);
         setup_q(&mut dev, &mut ctx, 1, 0x2000, 0x2100, 0x2200);
@@ -1097,8 +1108,8 @@ mod tests {
 
         // TX: one Ethernet frame (42 bytes) hdr desc + data desc.
         let frame: Vec<u8> = (0..42u16).map(|i| i as u8).collect();
-        put_desc(&mut ctx.mem, 0x2000, 0, 0x8000, 12, VIRTQ_DESC_F_NEXT, 1);
-        put_desc(&mut ctx.mem, 0x2000, 1, 0x8100, frame.len() as u32, 0, 0);
+        put_desc(ctx.mem, 0x2000, 0, 0x8000, 12, VIRTQ_DESC_F_NEXT, 1);
+        put_desc(ctx.mem, 0x2000, 1, 0x8100, frame.len() as u32, 0, 0);
         ctx.mem.write_bytes(0x8100, &frame).unwrap();
         ctx.mem.write_uint(0x2102, 2, 1).unwrap(); // tx avail idx
         ctx.mem.write_uint(0x2104, 2, 0).unwrap(); // ring[0]=0
@@ -1116,7 +1127,7 @@ mod tests {
         let reply: Vec<u8> = (100..142u16).map(|i| i as u8).collect();
         handle.from_stack.lock().unwrap().push_back(reply.clone());
         put_desc(
-            &mut ctx.mem,
+            ctx.mem,
             0x1000,
             0,
             0x9000,
@@ -1124,7 +1135,7 @@ mod tests {
             VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
             1,
         );
-        put_desc(&mut ctx.mem, 0x1000, 1, 0x9100, 2048, VIRTQ_DESC_F_WRITE, 0);
+        put_desc(ctx.mem, 0x1000, 1, 0x9100, 2048, VIRTQ_DESC_F_WRITE, 0);
         ctx.mem.write_uint(0x1102, 2, 1).unwrap();
         ctx.mem.write_uint(0x1104, 2, 0).unwrap();
         dev.tick(&mut ctx);
@@ -1135,5 +1146,79 @@ mod tests {
         assert_eq!(ctx.mem.read_uint(0x9000 + 10, 2).unwrap(), 1);
         assert_eq!(ctx.mem.read_uint(0x1202, 2).unwrap(), 1, "rx used.idx");
         assert_eq!(ctx.irq.acknowledge(), Some((11, 0x73)));
+    }
+
+    #[test]
+    fn virtio_common_cfg_spec_offsets() {
+        use rqem_core::{BusCtx, IrqRouter, MmioDevice};
+        let path = std::env::temp_dir().join(format!("rqem-virtio-cfg-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let backend = RawImage::open(&path).unwrap();
+        let mut blk = VirtioBlkPci::new(Box::new(backend), false, "TEST");
+
+        let (_slirp, handle) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        let mut net = VirtioNetPci::new(handle, rqem_net::DEFAULT_GUEST_MAC);
+
+        let mut mem = GuestMemory::new(4096);
+        let mut irq = IrqRouter::default();
+        let mut ctx = BusCtx {
+            irq: &mut irq,
+            mem: &mut mem,
+        };
+
+        // Check blk common_cfg offsets 0x10..=0x30
+        blk.mmio_write(0x10, 2, 0x0002, &mut ctx);
+        assert_eq!(blk.mmio_read(0x10, 2, &mut ctx), 0x0002, "blk msix_config");
+        assert_eq!(blk.mmio_read(0x12, 2, &mut ctx), 1, "blk num_queues");
+        blk.mmio_write(0x14, 1, 0x0F, &mut ctx);
+        assert_eq!(blk.mmio_read(0x14, 1, &mut ctx), 0x0F, "blk device_status");
+        assert_eq!(blk.mmio_read(0x15, 1, &mut ctx), 0, "blk config_generation");
+        blk.mmio_write(0x16, 2, 0, &mut ctx);
+        assert_eq!(blk.mmio_read(0x16, 2, &mut ctx), 0, "blk queue_select");
+        blk.mmio_write(0x18, 2, 64, &mut ctx);
+        assert_eq!(blk.mmio_read(0x18, 2, &mut ctx), 64, "blk queue_size");
+        blk.mmio_write(0x1A, 2, 3, &mut ctx);
+        assert_eq!(blk.mmio_read(0x1A, 2, &mut ctx), 3, "blk queue_msix_vector");
+        blk.mmio_write(0x20, 8, 0x1000, &mut ctx);
+        assert_eq!(blk.mmio_read(0x20, 8, &mut ctx), 0x1000, "blk queue_desc");
+        blk.mmio_write(0x28, 8, 0x2000, &mut ctx);
+        assert_eq!(blk.mmio_read(0x28, 8, &mut ctx), 0x2000, "blk queue_driver");
+        blk.mmio_write(0x30, 8, 0x3000, &mut ctx);
+        assert_eq!(blk.mmio_read(0x30, 8, &mut ctx), 0x3000, "blk queue_device");
+        blk.mmio_write(0x1C, 2, 1, &mut ctx);
+        assert_eq!(blk.mmio_read(0x1C, 2, &mut ctx), 1, "blk queue_enable");
+        assert_eq!(blk.mmio_read(0x1E, 2, &mut ctx), 0, "blk queue_notify_off");
+        // Reset via device_status = 0
+        blk.mmio_write(0x14, 1, 0, &mut ctx);
+        assert_eq!(
+            blk.mmio_read(0x1C, 2, &mut ctx),
+            0,
+            "blk reset disables queue"
+        );
+
+        // Check net common_cfg offsets 0x10..=0x30 across both queues
+        net.mmio_write(0x10, 2, 0x0001, &mut ctx);
+        assert_eq!(net.mmio_read(0x10, 2, &mut ctx), 0x0001, "net msix_config");
+        assert_eq!(net.mmio_read(0x12, 2, &mut ctx), 2, "net num_queues");
+        net.mmio_write(0x14, 1, 0x07, &mut ctx);
+        assert_eq!(net.mmio_read(0x14, 1, &mut ctx), 0x07, "net device_status");
+        assert_eq!(net.mmio_read(0x15, 1, &mut ctx), 0, "net config_generation");
+        net.mmio_write(0x16, 2, 1, &mut ctx);
+        assert_eq!(net.mmio_read(0x16, 2, &mut ctx), 1, "net queue_select=1");
+        net.mmio_write(0x18, 2, 32, &mut ctx);
+        assert_eq!(net.mmio_read(0x18, 2, &mut ctx), 32, "net queue_size");
+        net.mmio_write(0x1A, 2, 4, &mut ctx);
+        assert_eq!(net.mmio_read(0x1A, 2, &mut ctx), 4, "net queue_msix_vector");
+        net.mmio_write(0x20, 8, 0x4000, &mut ctx);
+        assert_eq!(net.mmio_read(0x20, 8, &mut ctx), 0x4000, "net queue_desc");
+        net.mmio_write(0x28, 8, 0x5000, &mut ctx);
+        assert_eq!(net.mmio_read(0x28, 8, &mut ctx), 0x5000, "net queue_driver");
+        net.mmio_write(0x30, 8, 0x6000, &mut ctx);
+        assert_eq!(net.mmio_read(0x30, 8, &mut ctx), 0x6000, "net queue_device");
+        net.mmio_write(0x1C, 2, 1, &mut ctx);
+        assert_eq!(net.mmio_read(0x1C, 2, &mut ctx), 1, "net queue_enable");
+        assert_eq!(net.mmio_read(0x1E, 2, &mut ctx), 1, "net queue_notify_off");
+
+        let _ = std::fs::remove_file(path);
     }
 }

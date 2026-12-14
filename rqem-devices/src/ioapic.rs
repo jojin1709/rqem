@@ -50,7 +50,7 @@ impl IoApic {
                 if i >= MAX_REDIR {
                     return 0;
                 }
-                if (reg - 0x10) % 2 == 0 {
+                if (reg - 0x10).is_multiple_of(2) {
                     self.rte_lo[i]
                 } else {
                     self.rte_hi[i]
@@ -64,7 +64,7 @@ impl IoApic {
         if (0x10..=0x3F).contains(&reg) {
             let i = ((reg - 0x10) / 2) as usize;
             if i < MAX_REDIR {
-                if (reg - 0x10) % 2 == 0 {
+                if (reg - 0x10).is_multiple_of(2) {
                     self.rte_lo[i] = value;
                 } else {
                     self.rte_hi[i] = value;

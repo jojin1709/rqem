@@ -94,12 +94,7 @@ impl IrqRouter {
     }
 
     pub fn irq_of_vector(&self, vector: u8) -> Option<u8> {
-        for irq in 0..16u8 {
-            if self.vector_of(irq) == vector {
-                return Some(irq);
-            }
-        }
-        None
+        (0..16u8).find(|&irq| self.vector_of(irq) == vector)
     }
 
     pub fn has_pending(&self) -> bool {

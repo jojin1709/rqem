@@ -154,7 +154,7 @@ fn launcher_hits(w: u32, h: u32) -> Vec<(Rect, Action)> {
         Action::BrowseCdrom,
     ));
     // RAM chips row y=292 h=40, 4 equal chips with 8px gaps.
-    let chip_w = (cw - 24) / 4;
+    let chip_w = cw.saturating_sub(24) / 4;
     for (i, mib) in RAM_OPTIONS.iter().enumerate() {
         v.push((
             Rect {
@@ -167,7 +167,7 @@ fn launcher_hits(w: u32, h: u32) -> Vec<(Rect, Action)> {
         ));
     }
     // Toggles row y=348: two half chips.
-    let half = (cw - 8) / 2;
+    let half = cw.saturating_sub(8) / 2;
     v.push((
         Rect {
             x: x0,
@@ -187,10 +187,10 @@ fn launcher_hits(w: u32, h: u32) -> Vec<(Rect, Action)> {
         Action::ToggleAudio,
     ));
     // Start button centred, 64px from bottom.
-    let sw = 300u32;
+    let sw = 300u32.min(w);
     v.push((
         Rect {
-            x: (w - sw) / 2,
+            x: w.saturating_sub(sw) / 2,
             y: h.saturating_sub(96),
             w: sw,
             h: 52,
@@ -256,6 +256,7 @@ fn text_width(s: &str, scale: u32) -> u32 {
     s.chars().count() as u32 * 8 * scale
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text(px: &mut [u32], w: u32, h: u32, mut x: u32, y: u32, s: &str, color: u32, scale: u32) {
     for ch in s.chars() {
         let glyph = FONT_8X16[ch as usize & 0xFF];
@@ -318,7 +319,7 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
 
     // Panel behind controls.
     let panel = Rect {
-        x: x0 - 12,
+        x: x0.saturating_sub(12),
         y: 158,
         w: cw + 24,
         h: 244,
@@ -326,7 +327,7 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
     fill_rect(px, w, h, panel, PANEL);
     border_rect(px, w, h, panel, PANEL_EDGE);
 
-    let browse_w = 110u32;
+    let browse_w = 110u32.min(cw);
     // Disk row.
     draw_text(px, w, h, x0 + 8, 150, "DISK IMAGE", MUTED, 1);
     let disk_row = Rect {
@@ -339,7 +340,7 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
     border_rect(px, w, h, disk_row, PANEL_EDGE);
     draw_text(px, w, h, x0 + 10, 182, &basename(&st.disk), TEXT, 1);
     let bb = Rect {
-        x: x0 + cw - browse_w,
+        x: x0 + cw.saturating_sub(browse_w),
         y: 170,
         w: browse_w,
         h: 40,
@@ -358,7 +359,7 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
     border_rect(px, w, h, cd_row, PANEL_EDGE);
     draw_text(px, w, h, x0 + 10, 234, &basename(&st.cdrom), TEXT, 1);
     let bb2 = Rect {
-        x: x0 + cw - browse_w,
+        x: x0 + cw.saturating_sub(browse_w),
         y: 222,
         w: browse_w,
         h: 40,
@@ -442,9 +443,9 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
     );
 }
 
-/// Run the GUI event loop on the current (main) thread. Never returns
-/// normally: exits the process when the window closes.
-pub fn run_gui(res: GuiResources, mode: GuiMode) -> ! {
+/// Run the GUI event loop on the current (main) thread. Returns when the
+/// user closes the window so the caller can shut down VM threads cleanly.
+pub fn run_gui(res: GuiResources, mode: GuiMode) {
     let event_loop = EventLoop::new().expect("winit event loop");
     let window = Arc::new(
         WindowBuilder::new()
@@ -476,14 +477,14 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) -> ! {
     let mut last_frame = Instant::now();
     let mut presented_size = (0u32, 0u32);
 
-    event_loop.set_control_flow(ControlFlow::Poll);
-    event_loop.run(move |event, elwt| {
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let _ = event_loop.run(move |event, elwt| {
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                std::process::exit(0);
+                elwt.exit();
             }
             Event::WindowEvent {
                 event: WindowEvent::DroppedFile(path),
@@ -588,9 +589,18 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) -> ! {
                 }
             },
             Event::AboutToWait => {
-                if last_frame.elapsed() < Duration::from_millis(8) {
-                    std::thread::sleep(Duration::from_millis(2));
-                    return;
+                match &ui_state {
+                    UiState::Launcher { .. } => {
+                        elwt.set_control_flow(ControlFlow::Wait);
+                    }
+                    UiState::Running => {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(
+                            Instant::now() + Duration::from_millis(16),
+                        ));
+                        if last_frame.elapsed() < Duration::from_millis(12) {
+                            return;
+                        }
+                    }
                 }
                 last_frame = Instant::now();
                 let size = window.inner_size();
@@ -655,10 +665,7 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) -> ! {
             }
             _ => {}
         }
-        let _ = elwt;
     });
-    #[allow(unreachable_code)]
-    std::process::exit(0);
 }
 
 fn start_vm(ui_state: &mut UiState) {

@@ -137,6 +137,9 @@ unsafe extern "system" fn memory_callback(
     let info = unsafe { &mut *memoryaccess };
     let machine = unsafe { &mut *ctx.machine };
     let size = info.AccessSize;
+    if size == 0 || size > 8 {
+        return HRESULT(0x8000_4001u32 as i32);
+    }
     if ctx.verbose && ctx.log_left > 0 {
         ctx.log_left -= 1;
         eprintln!(
@@ -217,7 +220,7 @@ unsafe extern "system" fn set_regs_callback(
 unsafe extern "system" fn translate_callback(
     context: *const c_void,
     gva: u64,
-    _translateflags: WHV_TRANSLATE_GVA_FLAGS,
+    translateflags: WHV_TRANSLATE_GVA_FLAGS,
     translationresult: *mut WHV_TRANSLATE_GVA_RESULT_CODE,
     gpa: *mut u64,
 ) -> HRESULT {
@@ -225,10 +228,36 @@ unsafe extern "system" fn translate_callback(
     if ctx.verbose && ctx.log_left > 0 {
         eprintln!("[rqem-whpx] emu translate gva={gva:#x}");
     }
-    // v0.1 identity map: guest RAM + BIOS alias are mapped 1:1, and early
-    // boot code runs with paging off or identity-mapped page tables.
-    // Non-identity paging translation is future work (use
-    // WHvTranslateGva against the VP when that lands).
+    // Check CR0.PG: when paging is enabled, translate via WHvTranslateGva;
+    // otherwise use the v0.1 identity map.
+    let mut cr0_val = WHV_REGISTER_VALUE::default();
+    let cr0_name = WHvX64RegisterCr0;
+    if unsafe { WHvGetVirtualProcessorRegisters(ctx.partition, VP0, &cr0_name, 1, &mut cr0_val) }
+        .is_ok()
+        && (unsafe { cr0_val.Reg64 } & 0x8000_0000) != 0
+    {
+        let mut res = WHV_TRANSLATE_GVA_RESULT::default();
+        let mut out_gpa = 0u64;
+        return match unsafe {
+            WHvTranslateGva(
+                ctx.partition,
+                VP0,
+                gva,
+                translateflags,
+                &mut res,
+                &mut out_gpa,
+            )
+        } {
+            Ok(()) => {
+                unsafe {
+                    *gpa = out_gpa;
+                    *translationresult = res.ResultCode;
+                }
+                HRESULT(0)
+            }
+            Err(e) => e.code(),
+        };
+    }
     unsafe {
         *gpa = gva;
         *translationresult = WHvTranslateGvaResultSuccess;
@@ -724,14 +753,19 @@ impl HypervisorBackend for WhpxBackend {
         // cancel the run from another thread; the Canceled exit unwinds to
         // the loop top where timers tick and interrupts inject.
         let watchdog_done = std::sync::Arc::new(AtomicBool::new(false));
-        struct DoneGuard(std::sync::Arc<AtomicBool>);
+        struct DoneGuard {
+            done: std::sync::Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
         impl Drop for DoneGuard {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
+                self.done.store(true, Ordering::Relaxed);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
             }
         }
-        let _done_guard = DoneGuard(std::sync::Arc::clone(&watchdog_done));
-        {
+        let watchdog_thread = {
             let done = std::sync::Arc::clone(&watchdog_done);
             let handle = self.cancel_handle();
             std::thread::spawn(move || {
@@ -745,8 +779,12 @@ impl HypervisorBackend for WhpxBackend {
                         cancel_partition(handle);
                     }
                 }
-            });
-        }
+            })
+        };
+        let _done_guard = DoneGuard {
+            done: watchdog_done,
+            handle: Some(watchdog_thread),
+        };
 
         loop {
             if opts.stop.load(Ordering::Relaxed) {

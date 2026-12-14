@@ -152,6 +152,19 @@ impl Qcow2Image {
         if crypt != 0 {
             return Err(BlockError::UnsupportedFeature("encrypted qcow2 image"));
         }
+        let backing_file_offset = be_u64(&b, 8);
+        let backing_file_size = be_u32(&b, 16);
+        if backing_file_offset != 0 || backing_file_size != 0 {
+            return Err(BlockError::UnsupportedFeature(
+                "qcow2 backing files are not supported",
+            ));
+        }
+        let refcount_order = if version >= 3 { be_u32(&b, 96) } else { 0 };
+        if refcount_order != 0 && !(3..=4).contains(&refcount_order) {
+            return Err(BlockError::UnsupportedFeature(
+                "refcount_order must be 0, 3 (8-bit), or 4 (16-bit)",
+            ));
+        }
         let cluster_bits = be_u32(&b, 20);
         if !(9..=21).contains(&cluster_bits) {
             return Err(BlockError::UnsupportedFeature(
@@ -160,8 +173,8 @@ impl Qcow2Image {
         }
         Ok(Qcow2Header {
             version,
-            backing_file_offset: be_u64(&b, 8),
-            backing_file_size: be_u32(&b, 16),
+            backing_file_offset,
+            backing_file_size,
             cluster_bits,
             virtual_size: be_u64(&b, 24),
             crypt_method: crypt,
@@ -169,7 +182,7 @@ impl Qcow2Image {
             l1_table_offset: be_u64(&b, 40),
             refcount_table_offset: be_u64(&b, 48),
             refcount_table_clusters: be_u32(&b, 56),
-            refcount_order: if version >= 3 { be_u32(&b, 96) } else { 0 },
+            refcount_order,
             incompatible_features: incompatible,
             compression_type: if version >= 3 { b[104] } else { 0 },
         })
@@ -212,11 +225,13 @@ impl Qcow2Image {
                 guest_offset: guest_off,
             });
         }
+        if l2_entry & OFLAG_ZERO != 0 {
+            return Ok(None);
+        }
         let host_off = l2_entry & L1E_OFFSET_MASK;
         if host_off == 0 {
             return Ok(None);
         }
-        let _ = OFLAG_ZERO;
         Ok(Some(host_off))
     }
 
@@ -249,16 +264,15 @@ impl Qcow2Image {
         let entry_off = block_off + slot * (bits as u64 / 8);
         let mut f = self.file.lock().unwrap();
         f.seek(SeekFrom::Start(entry_off))?;
-        let mut v: u16 = 0;
-        if bits <= 8 {
+        let v: u16 = if bits <= 8 {
             let mut b = [0u8; 1];
             f.read_exact(&mut b)?;
-            v = b[0] as u16;
+            b[0] as u16
         } else {
             let mut b = [0u8; 2];
             f.read_exact(&mut b)?;
-            v = u16::from_be_bytes(b);
-        }
+            u16::from_be_bytes(b)
+        };
         let _ = OFLAG_COPIED;
         Ok(v)
     }
@@ -334,8 +348,8 @@ impl Qcow2Image {
         let mut l2_table_off = l1_entry & L1E_OFFSET_MASK;
         if l2_table_off == 0 {
             l2_table_off = self.alloc_cluster()?;
-            self.write_be_u64_at(l1_slot, l2_table_off | OFLAG_COPIED)?;
             self.set_cluster_refcount(l2_table_off, 1)?;
+            self.write_be_u64_at(l1_slot, l2_table_off | OFLAG_COPIED)?;
         }
         let l2_slot = l2_table_off + l2_index * 8;
         let l2_entry = self.read_be_u64_at(l2_slot)?;
@@ -346,11 +360,21 @@ impl Qcow2Image {
         }
         let host_off = l2_entry & L1E_OFFSET_MASK;
         if host_off != 0 {
+            if l2_entry & OFLAG_ZERO != 0 {
+                // Preallocated zero cluster: zero it on disk and clear OFLAG_ZERO.
+                let cs = h.cluster_size() as usize;
+                {
+                    let mut f = self.file.lock().unwrap();
+                    f.seek(SeekFrom::Start(host_off))?;
+                    f.write_all(&vec![0u8; cs])?;
+                }
+                self.write_be_u64_at(l2_slot, host_off | OFLAG_COPIED)?;
+            }
             return Ok(host_off);
         }
         let data_off = self.alloc_cluster()?;
-        self.write_be_u64_at(l2_slot, data_off | OFLAG_COPIED)?;
         self.set_cluster_refcount(data_off, 1)?;
+        self.write_be_u64_at(l2_slot, data_off | OFLAG_COPIED)?;
         Ok(data_off)
     }
 }
@@ -479,7 +503,7 @@ mod tests {
     fn qcow2_header_and_reads() {
         let path = tmp("qcow2");
         make_image(&path, 200_000);
-        let mut img = Qcow2Image::open(&path).unwrap();
+        let img = Qcow2Image::open(&path).unwrap();
         assert_eq!(img.size_bytes(), 200_000);
         assert_eq!(img.header().version, 3);
         assert_eq!(img.header().cluster_size(), 65536);

@@ -53,9 +53,10 @@ impl Machine {
     }
 
     fn in_hole(&self, gpa: u64, size: u8) -> bool {
+        let end = gpa.saturating_add(size as u64);
         self.memory_holes
             .iter()
-            .any(|(base, len)| gpa >= *base && gpa + size as u64 <= base + len)
+            .any(|(base, len)| gpa < base.saturating_add(*len) && end > *base)
     }
 
     /// Register a PIO device covering `base..base+len`.
@@ -127,7 +128,9 @@ impl Machine {
         if !self.in_hole(gpa, size) && self.memory.contains(gpa, size as usize) {
             return self.memory.read_uint(gpa, size).unwrap_or(0);
         }
-        let end = gpa + size as u64;
+        let Some(end) = gpa.checked_add(size as u64) else {
+            return 0;
+        };
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -146,7 +149,9 @@ impl Machine {
         if !self.in_hole(gpa, size) && self.memory.contains(gpa, size as usize) {
             return self.memory.write_uint(gpa, size, value).is_ok();
         }
-        let end = gpa + size as u64;
+        let Some(end) = gpa.checked_add(size as u64) else {
+            return false;
+        };
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -165,7 +170,9 @@ impl Machine {
         if !self.in_hole(gpa, size) && self.memory.contains(gpa, size as usize) {
             return true;
         }
-        let end = gpa + size as u64;
+        let Some(end) = gpa.checked_add(size as u64) else {
+            return false;
+        };
         self.mmio_regions
             .iter()
             .any(|(base, len, _)| gpa >= *base && end <= base + len)

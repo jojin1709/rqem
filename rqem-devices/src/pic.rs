@@ -7,6 +7,7 @@
 //! mode subtleties are out of scope for v0.1 (BIOS-boot path).
 
 use rqem_core::{BusCtx, IrqRouter, PioDevice};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChipState {
@@ -143,6 +144,20 @@ impl PioDevice for Pic8259Pair {
             }
             _ => {}
         }
+    }
+}
+
+/// Shared wrapper so master (`0x20..0x22`) and slave (`0xA0..0xA2`) ports
+/// route to the same [`Pic8259Pair`] instance.
+pub struct SharedPic(pub Arc<Mutex<Pic8259Pair>>);
+
+impl PioDevice for SharedPic {
+    fn pio_read(&mut self, port: u16, size: u8, ctx: &mut BusCtx<'_>) -> u64 {
+        self.0.lock().unwrap().pio_read(port, size, ctx)
+    }
+
+    fn pio_write(&mut self, port: u16, size: u8, value: u64, ctx: &mut BusCtx<'_>) {
+        self.0.lock().unwrap().pio_write(port, size, value, ctx)
     }
 }
 

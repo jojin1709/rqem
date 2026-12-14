@@ -17,7 +17,6 @@ edition = "2021"
 license = "GPL-2.0-or-later"
 authors = ["Jojin John"]
 repository = "https://github.com"
-homepage = "https://github.com"
 readme = "README.md"
 keywords = ["emulator", "hypervisor", "virtualization", "qemu", "whpx"]
 categories = ["emulators", "virtualization"]

@@ -58,11 +58,17 @@ impl GuestMemory {
     /// Used by the WHPX backend for `WHvMapGpaRange`. The buffer must not
     /// move while mapped (it lives inside `Machine`, which is not moved
     /// after mapping starts).
+    #[allow(unsafe_code)]
     pub fn as_ptr(&self) -> *const u8 {
+        // SAFETY: `self.offset < PAGE <= self.storage.len()`, so `add(self.offset)`
+        // stays within the allocated `Vec<u8>` buffer.
         unsafe { self.storage.as_ptr().add(self.offset) }
     }
 
+    #[allow(unsafe_code)]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `self.offset < PAGE <= self.storage.len()`, so `add(self.offset)`
+        // stays within the allocated `Vec<u8>` buffer.
         unsafe { self.storage.as_mut_ptr().add(self.offset) }
     }
 

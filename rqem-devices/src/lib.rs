@@ -30,7 +30,7 @@ pub use cmos::CmosRtc;
 pub use debugcon::DebugCon;
 pub use ioapic::IoApic;
 pub use pci::{PciBus, PciHostBridge, PciMmioRouter, PcieRootComplex};
-pub use pic::Pic8259Pair;
+pub use pic::{Pic8259Pair, SharedPic};
 pub use pit::{Pit8253, SpeakerGate};
 pub use ps2::{Ps2Controller, Ps2Handle, Ps2State};
 pub use serial::Serial16550;

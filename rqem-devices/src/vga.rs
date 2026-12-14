@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const VGA_FB_SIZE: usize = 16 * 1024 * 1024;
+pub const MAX_VBE_WIDTH: u32 = 4096;
+pub const MAX_VBE_HEIGHT: u32 = 4096;
 pub const VGA_BIOS_VENDOR: u16 = 0x1234;
 pub const VGA_BIOS_DEVICE: u16 = 0x1111;
 
@@ -149,8 +151,8 @@ impl VgaState {
     }
 
     fn render_vbe(&mut self, fb: &mut Framebuffer) {
-        let w = self.dispi[DISPI_XRES] as u32;
-        let h = self.dispi[DISPI_YRES] as u32;
+        let w = (self.dispi[DISPI_XRES] as u32).min(MAX_VBE_WIDTH);
+        let h = (self.dispi[DISPI_YRES] as u32).min(MAX_VBE_HEIGHT);
         let bpp = self.dispi[DISPI_BPP] as usize;
         let virt_w = if self.dispi[DISPI_VIRT_WIDTH] != 0 {
             self.dispi[DISPI_VIRT_WIDTH] as u32
@@ -222,11 +224,10 @@ impl VgaState {
                 let fg = PALETTE16[(attr & 0x0F) as usize];
                 let bg = PALETTE16[((attr >> 4) & 0x0F) as usize];
                 let glyph = FONT_8X16[ch];
-                for gy in 0..16usize {
-                    let bits = glyph[gy];
+                for (gy, &bits) in glyph.iter().enumerate() {
                     for gx in 0..8usize {
                         let px = if bits & (0x80 >> gx) != 0 { fg } else { bg };
-                        let i = (((row * 16 + gy) * 640 + (col * 8 + gx)) * 4) as usize;
+                        let i = ((row * 16 + gy) * 640 + (col * 8 + gx)) * 4;
                         fb.pixels[i..i + 4].copy_from_slice(&px);
                     }
                 }

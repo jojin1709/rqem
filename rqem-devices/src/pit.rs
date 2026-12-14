@@ -82,8 +82,7 @@ impl PitState {
         };
         let elapsed = self.elapsed_ticks(idx);
         let remaining = if c.mode == 2 || c.mode == 3 {
-            let r = n - (elapsed % n);
-            r
+            n - (elapsed % n)
         } else {
             (n - elapsed).max(0.0)
         };
@@ -320,7 +319,7 @@ mod tests {
             irq: &mut irq,
             mem: &mut mem,
         };
-        pit.pio_write(0x43, 1, 0b00_11_011_0, &mut ctx);
+        pit.pio_write(0x43, 1, 0b0011_0110, &mut ctx);
         pit.pio_write(0x40, 1, 0x00, &mut ctx);
         pit.pio_write(0x40, 1, 0x10, &mut ctx);
         let lo = pit.pio_read(0x40, 1, &mut ctx);

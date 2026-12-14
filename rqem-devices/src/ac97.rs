@@ -31,6 +31,7 @@ const PI_PCR: u64 = 0x0A;
 const PO_BDBAR: u64 = 0x10;
 const PO_CIV: u64 = 0x14;
 const PO_LVI: u64 = 0x15;
+#[allow(dead_code)]
 const PO_SR: u64 = 0x16;
 const PO_PICB: u64 = 0x18;
 const PO_PCR: u64 = 0x1A;
@@ -249,7 +250,7 @@ impl Ac97State {
                 let mut pcm = vec![0u8; byte_len];
                 if ctx.mem.read_bytes(buf_addr, &mut pcm).is_ok() {
                     let mut samples = Vec::with_capacity(byte_len / 2);
-                    for c in pcm.chunks_exact(2) {
+                    for c in pcm.as_chunks::<2>().0 {
                         samples.push(i16::from_le_bytes([c[0], c[1]]));
                     }
                     self.sink.lock().unwrap().push_samples(&samples);

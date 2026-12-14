@@ -151,7 +151,7 @@ impl Default for PciBus {
 
 impl PciBus {
     pub fn new() -> Self {
-        let mut host = PciFunction::new(0, 0, 0, 0x8086, 0x1237, 0x0600_00, 0x02);
+        let mut host = PciFunction::new(0, 0, 0, 0x8086, 0x1237, 0x0006_0000, 0x02);
         host.space[0x0E] = 0x80;
         host.sync_bar_space();
         Self {
@@ -188,7 +188,7 @@ impl PciBus {
         let dev = self.free_slot().ok_or("no free PCI device slot")?;
         let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
         let bar_addr = self.alloc_aperture(bar_size, bar_size);
-        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1042, 0x0100_00, 0x01);
+        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1042, 0x0001_0000, 0x01);
         func.space[0x3C] = 10; // interrupt line (INTx -> IRQ10)
         func.space[0x3D] = 1; // interrupt pin INTA
         func.space[0x34] = 0x40; // capability pointer
@@ -214,7 +214,7 @@ impl PciBus {
         let dev = self.free_slot().ok_or("no free PCI device slot")?;
         let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
         let bar_addr = self.alloc_aperture(bar_size, bar_size);
-        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1041, 0x0200_00, 0x01);
+        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1041, 0x0002_0000, 0x01);
         func.space[0x3C] = 11; // interrupt line (INTx -> IRQ11)
         func.space[0x3D] = 1;
         func.space[0x34] = 0x40;
@@ -250,7 +250,7 @@ impl PciBus {
     ) -> Result<(u8, u64), String> {
         let dev = self.free_slot().ok_or("no free PCI device slot")?;
         let bm_bar = self.alloc_aperture(0x1000, 0x1000);
-        let mut func = PciFunction::new(0, dev, 0, 0x8086, 0x2415, 0x0401_00, 0x00);
+        let mut func = PciFunction::new(0, dev, 0, 0x8086, 0x2415, 0x0004_0100, 0x00);
         func.space[0x3C] = crate::ac97::AC97_IRQ;
         func.space[0x3D] = 1;
         func.bars[0] = Some(PciBar::io(0x100, crate::ac97::AC97_IO_BAR_ADDR as u64));
@@ -270,7 +270,7 @@ impl PciBus {
         let fb_size = crate::vga::VGA_FB_SIZE as u64;
         let fb_bar = self.alloc_aperture(fb_size, fb_size);
         let reg_bar = self.alloc_aperture(0x1000, 0x1000);
-        let mut func = PciFunction::new(0, dev, 0, 0x1234, 0x1111, 0x0300_00, 0x00);
+        let mut func = PciFunction::new(0, dev, 0, 0x1234, 0x1111, 0x0003_0000, 0x00);
         func.bars[0] = Some(PciBar::mem64(fb_size, fb_bar));
         func.bars[1] = Some(PciBar::io(0x100, 0xE000));
         func.bars[2] = Some(PciBar::mem32(0x1000, reg_bar));
@@ -349,7 +349,7 @@ impl PciBus {
             return;
         };
         let shift = ((off & 3) as u32) * 8;
-        let mask = (lane_mask(size) as u32) << shift;
+        let mask = lane_mask(size) << shift;
         let aligned = off & !3;
         let cur = u32::from_le_bytes([
             e.func.space[aligned],
@@ -372,14 +372,14 @@ impl PciBus {
         let is_high = idx > 0 && matches!(&e.func.bars[idx - 1], Some(b) if b.is64);
         if is_high {
             if let Some(bar) = &mut e.func.bars[idx - 1] {
-                let mask = (lane_mask(size) as u32) << shift;
+                let mask = lane_mask(size) << shift;
                 let cur = (bar.addr >> 32) as u32;
                 let new = (cur & !mask) | (((val as u32) << shift) & mask);
                 bar.addr = (bar.addr & 0xFFFF_FFFF) | ((new as u64) << 32);
                 bar.addr &= !(bar.size - 1);
             }
         } else if let Some(bar) = &mut e.func.bars[idx] {
-            let mask = (lane_mask(size) as u32) << shift;
+            let mask = lane_mask(size) << shift;
             let cur = bar.low_dword();
             let new = (cur & !mask) | (((val as u32) << shift) & mask);
             // Strip type bits, then mask to the programmed region size.
@@ -388,7 +388,7 @@ impl PciBus {
             bar.addr = base & !(bar.size - 1) & !(if bar.io { 0x3u64 } else { 0xFu64 });
         }
         // No BAR: writes ignored (reads return all-ones).
-        let mut e2 = e;
+        let e2 = e;
         e2.func.sync_bar_space();
     }
 
@@ -539,7 +539,7 @@ impl PioDevice for PciHostBridge {
                 let (b, d, f) = decode_addr(a);
                 let dword = bus.config_read(b, d, f, (a & !3) as usize & 0xFF, 4);
                 let shift = (port & 3) * 8;
-                ((dword >> shift) & lane_mask(size) as u64) as u64
+                (dword >> shift) & lane_mask(size) as u64
             }
             _ => 0xFFFF_FFFF,
         }
@@ -674,8 +674,8 @@ mod tests {
         assert_eq!(bus.config_read(0, dev, 0, 0x10, 4), 0xFFFF_0004);
         assert_eq!(bus.config_read(0, dev, 0, 0x14, 4), 0xFFFF_FFFF);
         // Restore original BAR.
-        bus.config_write(0, dev, 0, 0x10, 4, (bar & 0xFFFF_FFFF) as u64 | 4);
-        bus.config_write(0, dev, 0, 0x14, 4, (bar >> 32) as u64);
+        bus.config_write(0, dev, 0, 0x10, 4, (bar & 0xFFFF_FFFF) | 4);
+        bus.config_write(0, dev, 0, 0x14, 4, bar >> 32);
         assert_eq!(
             bus.config_read(0, dev, 0, 0x10, 4),
             ((bar as u32) | 4) as u64
@@ -765,12 +765,12 @@ mod tests {
         wr(&mut bus, &mut ctx, 0x0C, 4, 1);
 
         // Program queue 0: desc@0x1000 avail@0x1100 used@0x1200, size 128.
-        wr(&mut bus, &mut ctx, 0x10, 2, 0); // queue_select=0
-        wr(&mut bus, &mut ctx, 0x12, 2, 128); // queue_size
+        wr(&mut bus, &mut ctx, 0x16, 2, 0); // queue_select=0
+        wr(&mut bus, &mut ctx, 0x18, 2, 128); // queue_size
         wr(&mut bus, &mut ctx, 0x20, 8, 0x1000);
         wr(&mut bus, &mut ctx, 0x28, 8, 0x1100);
         wr(&mut bus, &mut ctx, 0x30, 8, 0x1200);
-        wr(&mut bus, &mut ctx, 0x16, 2, 1); // queue_enable
+        wr(&mut bus, &mut ctx, 0x1C, 2, 1); // queue_enable
 
         // Helper: build one request chain at descriptor index base.
         let put_desc =
@@ -813,7 +813,7 @@ mod tests {
 
         // READ sector 0 -> desc 0/1/2, avail idx=1.
         put_req(
-            &mut ctx.mem,
+            ctx.mem,
             0,
             VIRTIO_BLK_T_IN,
             0,
@@ -844,7 +844,7 @@ mod tests {
 
         // WRITE sector 128 (guest offset 64 KiB, unallocated -> COW alloc)
         // chain desc 3/4/5, avail idx=2 ring[1]=3.
-        put_req(&mut ctx.mem, 3, VIRTIO_BLK_T_OUT, 128, 0x3100, 5, 0, 0x4100);
+        put_req(ctx.mem, 3, VIRTIO_BLK_T_OUT, 128, 0x3100, 5, 0, 0x4100);
         ctx.mem.write_bytes(0x3100, b"COW42").unwrap();
         ctx.mem.write_uint(0x1102, 2, 2).unwrap();
         ctx.mem.write_uint(0x1104 + 2, 2, 3).unwrap();
@@ -854,7 +854,7 @@ mod tests {
 
         // READ back sector 128 -> chain desc 6/7/8, avail idx=3 ring[2]=6.
         put_req(
-            &mut ctx.mem,
+            ctx.mem,
             6,
             VIRTIO_BLK_T_IN,
             128,
@@ -873,7 +873,7 @@ mod tests {
 
         // GET_ID -> serial string.
         put_req(
-            &mut ctx.mem,
+            ctx.mem,
             9,
             VIRTIO_BLK_T_GET_ID,
             0,
@@ -892,7 +892,7 @@ mod tests {
 
         // The COW-written cluster landed in the qcow2 file itself.
         drop(bus);
-        let mut img = rqem_block::Qcow2Image::open(&path).unwrap();
+        let img = rqem_block::Qcow2Image::open(&path).unwrap();
         let mut b5 = [0u8; 5];
         img.read_at(65536, &mut b5).unwrap();
         assert_eq!(&b5, b"COW42");

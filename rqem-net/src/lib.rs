@@ -21,7 +21,8 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -48,6 +49,9 @@ pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 pub type FrameQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
+const MAX_FRAME_QUEUE: usize = 512;
+const MAX_PENDING_TO_GUEST: usize = 256 * 1024;
+
 fn frame_queue() -> FrameQueue {
     Arc::new(Mutex::new(VecDeque::new()))
 }
@@ -63,7 +67,10 @@ pub struct SlirpHandle {
 
 impl SlirpHandle {
     pub fn guest_transmit(&self, frame: Vec<u8>) {
-        self.to_stack.lock().unwrap().push_back(frame);
+        let mut q = self.to_stack.lock().unwrap();
+        if q.len() < MAX_FRAME_QUEUE {
+            q.push_back(frame);
+        }
     }
     pub fn guest_receive(&self) -> Option<Vec<u8>> {
         self.from_stack.lock().unwrap().pop_front()
@@ -93,7 +100,10 @@ impl TxToken for TxTok {
         let TxTok { mut buf, outbox } = self;
         let r = f(&mut buf[..len]);
         buf.truncate(len);
-        outbox.lock().unwrap().push_back(buf);
+        let mut q = outbox.lock().unwrap();
+        if q.len() < MAX_FRAME_QUEUE {
+            q.push_back(buf);
+        }
         r
     }
 }
@@ -137,7 +147,7 @@ struct TcpSession {
     remote_ip: Ipv4Address,
     remote_port: u16,
     stream_slot: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
-    connecting: bool,
+    connect_failed: Arc<AtomicBool>,
     pending_to_guest: Vec<u8>,
 }
 
@@ -236,15 +246,25 @@ impl Slirp {
 
     /// Spawn the poller thread; returns immediately with a device handle.
     pub fn spawn(self) -> SlirpHandle {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, _join) = self.spawn_stoppable(stop);
+        handle
+    }
+
+    /// Spawn the poller thread with a stop signal and return `(SlirpHandle, JoinHandle)`.
+    pub fn spawn_stoppable(
+        self,
+        stop: Arc<AtomicBool>,
+    ) -> (SlirpHandle, std::thread::JoinHandle<()>) {
         let handle = self.handle.clone();
-        std::thread::spawn(move || {
+        let join = std::thread::spawn(move || {
             let mut slirp = self;
-            loop {
+            while !stop.load(Ordering::Relaxed) {
                 slirp.poll();
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        handle
+        (handle, join)
     }
 
     fn now(&self) -> SmolInstant {
@@ -323,7 +343,7 @@ impl Slirp {
                 remote_ip: dst_ip,
                 remote_port: dst_port,
                 stream_slot: Arc::new(Mutex::new(None)),
-                connecting: true,
+                connect_failed: Arc::new(AtomicBool::new(false)),
                 pending_to_guest: Vec::new(),
             });
             self.start_connect(dst_ip, dst_port, self.tcp_sessions.len() - 1);
@@ -384,12 +404,18 @@ impl Slirp {
 
     fn start_connect(&self, ip: Ipv4Address, port: u16, idx: usize) {
         let slot = Arc::clone(&self.tcp_sessions[idx].stream_slot);
+        let failed = Arc::clone(&self.tcp_sessions[idx].connect_failed);
         std::thread::spawn(move || {
             let addr = SocketAddr::from((to_std_ipv4(ip), port));
-            if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                let _ = stream.set_nonblocking(true);
-                let _ = stream.set_nodelay(true);
-                *slot.lock().unwrap() = Some(Arc::new(Mutex::new(stream)));
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(stream) => {
+                    let _ = stream.set_nonblocking(true);
+                    let _ = stream.set_nodelay(true);
+                    *slot.lock().unwrap() = Some(Arc::new(Mutex::new(stream)));
+                }
+                Err(_) => {
+                    failed.store(true, Ordering::Relaxed);
+                }
             }
         });
     }
@@ -434,7 +460,16 @@ impl Slirp {
 
     fn bridge_sessions(&mut self) {
         // TCP bridges.
+        let mut dead_tcp = Vec::new();
         for i in 0..self.tcp_sessions.len() {
+            if self.tcp_sessions[i].connect_failed.load(Ordering::Relaxed) {
+                let sock = self
+                    .sockets
+                    .get_mut::<tcp::Socket>(self.tcp_sessions[i].handle);
+                sock.abort();
+                dead_tcp.push(i);
+                continue;
+            }
             // Pick up finished connect.
             let stream_opt = self.tcp_sessions[i].stream_slot.lock().unwrap().clone();
             if stream_opt.is_none() {
@@ -460,35 +495,49 @@ impl Slirp {
                     }
                 }
             }
-            // host -> guest (buffered for partial sends)
-            {
+            // host -> guest (buffered for partial sends, bounded)
+            let mut host_eof = false;
+            if self.tcp_sessions[i].pending_to_guest.len() < MAX_PENDING_TO_GUEST {
                 let mut g = stream.lock().unwrap();
                 let mut buf = [0u8; 8192];
                 loop {
+                    if self.tcp_sessions[i].pending_to_guest.len() >= MAX_PENDING_TO_GUEST {
+                        break;
+                    }
                     match g.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            host_eof = true;
+                            break;
+                        }
                         Ok(n) => self.tcp_sessions[i]
                             .pending_to_guest
                             .extend_from_slice(&buf[..n]),
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
+                        Err(_) => {
+                            host_eof = true;
+                            break;
+                        }
                     }
                 }
             }
+            let sock = self
+                .sockets
+                .get_mut::<tcp::Socket>(self.tcp_sessions[i].handle);
             if !self.tcp_sessions[i].pending_to_guest.is_empty() {
-                let sock = self
-                    .sockets
-                    .get_mut::<tcp::Socket>(self.tcp_sessions[i].handle);
-                match sock.send_slice(&self.tcp_sessions[i].pending_to_guest) {
-                    Ok(n) => {
-                        self.tcp_sessions[i].pending_to_guest.drain(..n);
-                    }
-                    Err(_) => {}
+                if let Ok(n) = sock.send_slice(&self.tcp_sessions[i].pending_to_guest) {
+                    self.tcp_sessions[i].pending_to_guest.drain(..n);
                 }
             }
-            // Close propagation: if host stream EOF and socket drained, abort.
-            // (Kept simple in v0.1: sessions live until stack GC; sockets in
-            // Closed state are left in the set.)
+            if host_eof && self.tcp_sessions[i].pending_to_guest.is_empty() {
+                sock.close();
+            }
+            if sock.state() == tcp::State::Closed {
+                dead_tcp.push(i);
+            }
+        }
+        for i in dead_tcp.into_iter().rev() {
+            let s = self.tcp_sessions.swap_remove(i);
+            self.sockets.remove(s.handle);
         }
         // UDP bridges.
         for i in 0..self.udp_sessions.len() {
@@ -502,34 +551,24 @@ impl Slirp {
                     .sockets
                     .get_mut::<udp::Socket>(self.udp_sessions[i].handle);
                 let mut buf = [0u8; 2048];
-                loop {
-                    match sock.recv_slice(&mut buf) {
-                        Ok((n, _endpoint)) => {
-                            let _ = self.udp_sessions[i].host.send(&buf[..n]);
-                        }
-                        Err(_) => break,
-                    }
+                while let Ok((n, _endpoint)) = sock.recv_slice(&mut buf) {
+                    let _ = self.udp_sessions[i].host.send(&buf[..n]);
                 }
             }
             // host -> guest
             {
                 let mut buf = [0u8; 2048];
-                loop {
-                    match self.udp_sessions[i].host.recv(&mut buf) {
-                        Ok(n) => {
-                            let sock = self
-                                .sockets
-                                .get_mut::<udp::Socket>(self.udp_sessions[i].handle);
-                            let _ = sock.send_slice(
-                                &buf[..n],
-                                IpEndpoint {
-                                    addr: peer_ip.into(),
-                                    port: peer_port,
-                                },
-                            );
-                        }
-                        Err(_) => break,
-                    }
+                while let Ok(n) = self.udp_sessions[i].host.recv(&mut buf) {
+                    let sock = self
+                        .sockets
+                        .get_mut::<udp::Socket>(self.udp_sessions[i].handle);
+                    let _ = sock.send_slice(
+                        &buf[..n],
+                        IpEndpoint {
+                            addr: peer_ip.into(),
+                            port: peer_port,
+                        },
+                    );
                 }
             }
         }
@@ -633,8 +672,8 @@ fn build_dhcp_reply(req: &[u8]) -> Option<Vec<u8>> {
     out[2] = 6; // hlen
     out[4..8].copy_from_slice(xid);
     out[10..12].copy_from_slice(&[0x80, 0x00]); // flags: broadcast reply
-    out[16..20].copy_from_slice(&guest_ip().as_bytes()); // yiaddr
-    out[20..24].copy_from_slice(&gateway_ip().as_bytes()); // siaddr
+    out[16..20].copy_from_slice(guest_ip().as_bytes()); // yiaddr
+    out[20..24].copy_from_slice(gateway_ip().as_bytes()); // siaddr
     out[28..44].copy_from_slice(chaddr);
     out[236..240].copy_from_slice(&[99, 130, 83, 99]);
     let mut opts: Vec<u8> = Vec::new();
@@ -644,11 +683,11 @@ fn build_dhcp_reply(req: &[u8]) -> Option<Vec<u8>> {
         opts.extend_from_slice(data);
     };
     opt(53, &[resp_type]);
-    opt(54, &gateway_ip().as_bytes());
+    opt(54, gateway_ip().as_bytes());
     opt(51, &86400u32.to_be_bytes());
     opt(1, &[255, 255, 255, 0]);
-    opt(3, &gateway_ip().as_bytes());
-    opt(6, &dns_ip().as_bytes());
+    opt(3, gateway_ip().as_bytes());
+    opt(6, dns_ip().as_bytes());
     opt(28, &[10, 0, 2, 255]);
     opts.push(255);
     out[240..240 + opts.len()].copy_from_slice(&opts);
@@ -661,12 +700,12 @@ mod tests {
 
     fn checksum(data: &[u8]) -> u16 {
         let mut sum: u32 = 0;
-        let mut chunks = data.chunks_exact(2);
-        for c in &mut chunks {
-            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        let (chunks, rem) = data.as_chunks::<2>();
+        for c in chunks {
+            sum += u16::from_be_bytes(*c) as u32;
         }
-        if !chunks.remainder().is_empty() {
-            sum += (chunks.remainder()[0] as u32) << 8;
+        if let Some(&b) = rem.first() {
+            sum += (b as u32) << 8;
         }
         while sum >> 16 != 0 {
             sum = (sum & 0xFFFF) + (sum >> 16);
@@ -735,7 +774,7 @@ mod tests {
         let reply = handle.guest_receive().expect("DHCP reply frame queued");
         // Ethernet/IP/UDP headers then DHCP.
         assert!(
-            &reply[0..6] == &DEFAULT_GUEST_MAC[..] || &reply[0..6] == &[0xFF; 6][..],
+            reply[0..6] == DEFAULT_GUEST_MAC[..] || reply[0..6] == [0xFF; 6][..],
             "dst = guest MAC or broadcast (DHCP broadcast reply)"
         );
         assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0800);

@@ -17,6 +17,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
 
@@ -40,9 +44,10 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $stage = "rqem-bundle"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\firmware" | Out-Null
           Copy-Item "target\release\rqem.exe" "$stage\rqem.exe"
-          Copy-Item "firmware" "$stage\firmware" -Recurse
+          Copy-Item "firmware\bios-256k.bin" "$stage\firmware\bios-256k.bin"
+          Copy-Item "firmware\vgabios-stdvga.bin" "$stage\firmware\vgabios-stdvga.bin"
           Copy-Item "README.md" "$stage\README.md"
           Copy-Item "LICENSE" "$stage\LICENSE"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$stage\THIRD_PARTY_NOTICES.md"

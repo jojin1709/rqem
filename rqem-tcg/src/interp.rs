@@ -41,21 +41,11 @@ impl From<TranslateError> for InterpError {
 
 pub type InterpResult<T> = Result<T, InterpError>;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Interpreter {
     pub regs: CpuRegs,
     pub zf: bool,
     pub cf: bool,
-}
-
-impl Default for Interpreter {
-    fn default() -> Self {
-        Self {
-            regs: CpuRegs::default(),
-            zf: false,
-            cf: false,
-        }
-    }
 }
 
 impl Interpreter {
@@ -91,9 +81,8 @@ impl Interpreter {
         // Default flow: fall through to the next instruction.
         self.regs.rip = block.next_gpa;
         for op in &block.ops {
-            match self.execute_op(*op, block.next_gpa, machine)? {
-                Some(outcome) => return Ok(outcome),
-                None => {}
+            if let Some(outcome) = self.execute_op(*op, block.next_gpa, machine)? {
+                return Ok(outcome);
             }
         }
         Ok(StepOutcome::Advanced)

@@ -21,7 +21,7 @@ use rqem_devices::serial::InputQueue;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 
@@ -173,10 +173,18 @@ fn default_bios_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+struct BuiltMachine {
+    machine: Machine,
+    serial_input: InputQueue,
+    entry: rqem_core::EntryPoint,
+    slirp_join: Option<std::thread::JoinHandle<()>>,
+}
+
 fn build_machine(
     cfg: &RunConfig,
     gui: &rqem_ui::GuiResources,
-) -> Result<(Machine, InputQueue, rqem_core::EntryPoint), String> {
+    stop: &Arc<AtomicBool>,
+) -> Result<BuiltMachine, String> {
     let ram_bytes = (cfg.memory_mib * 1024 * 1024) as usize;
     if ram_bytes < 1024 * 1024 {
         return Err("--memory-mib must be at least 1".into());
@@ -205,8 +213,9 @@ fn build_machine(
     let pit = rqem_devices::Pit8253::new();
     machine.register_pio(0x61, 1, Box::new(pit.speaker_port()));
     machine.register_pio(0x40, 4, Box::new(pit));
-    machine.register_pio(0x20, 2, Box::new(rqem_devices::Pic8259Pair::default()));
-    machine.register_pio(0xA0, 2, Box::new(rqem_devices::Pic8259Pair::default()));
+    let pic = Arc::new(Mutex::new(rqem_devices::Pic8259Pair::default()));
+    machine.register_pio(0x20, 2, Box::new(rqem_devices::SharedPic(Arc::clone(&pic))));
+    machine.register_pio(0xA0, 2, Box::new(rqem_devices::SharedPic(pic)));
     machine.register_pio(0x70, 2, Box::new(rqem_devices::CmosRtc::new(extended_kb)));
     // One 8042 controller spanning 0x60..0x64 (speaker port 0x61 above is
     // registered first, so Machine's first-match dispatch keeps it PIT's).
@@ -267,9 +276,11 @@ fn build_machine(
             .map_err(|e| format!("adding VGA: {e}"))?;
         eprintln!("[rqem] vga-pci at 00:{dev:02x}.0 FB BAR0={fb_bar:#x} REGS BAR2={reg_bar:#x}");
     }
+    let mut slirp_join = None;
     if cfg.net == "user" {
         let (slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
-        let handle = slirp.spawn();
+        let (handle, join) = slirp.spawn_stoppable(Arc::clone(stop));
+        slirp_join = Some(join);
         let (dev, bar) = pci_bus
             .lock()
             .unwrap()
@@ -399,7 +410,12 @@ fn build_machine(
         eprintln!("[rqem] virtio-blk-pci (cdrom) at 00:{dev:02x}.0 BAR0={bar:#x}");
     }
 
-    Ok((machine, serial_input, entry))
+    Ok(BuiltMachine {
+        machine,
+        serial_input,
+        entry,
+        slirp_join,
+    })
 }
 
 fn pick_backend(kind: &str) -> Result<Box<dyn HypervisorBackend>, String> {
@@ -449,7 +465,10 @@ async fn main() -> ExitCode {
         )
     }) {
         // ATTACH_PARENT_PROCESS = 0xFFFF_FFFF
+        #[allow(unsafe_code)]
         unsafe {
+            // SAFETY: Win32 AttachConsole(ATTACH_PARENT_PROCESS) is safe to call
+            // at startup before stdout/stderr are used.
             let _ = windows::Win32::System::Console::AttachConsole(u32::MAX);
         }
     }
@@ -498,45 +517,63 @@ async fn main() -> ExitCode {
         let (tx, rx) = std::sync::mpsc::channel::<rqem_ui::VmConfig>();
         let gui_waiter = gui.clone();
         let handle = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel_handle = Arc::new(AtomicU64::new(0));
+        let vcpu_join = Arc::new(Mutex::new(None));
+        let slirp_join = Arc::new(Mutex::new(None));
+        let stop_bg = Arc::clone(&stop);
+        let cancel_bg = Arc::clone(&cancel_handle);
+        let vcpu_bg = Arc::clone(&vcpu_join);
+        let slirp_bg = Arc::clone(&slirp_join);
+        let launcher_thread = std::thread::spawn(move || {
             let Ok(vm) = rx.recv() else { return };
-            let mut cfg2 = RunConfig::default();
-            cfg2.disk = vm.disk;
-            cfg2.cdrom = vm.cdrom;
-            cfg2.memory_mib = vm.memory_mib;
-            cfg2.net = if vm.net { "user".into() } else { "none".into() };
-            cfg2.audio = vm.audio;
-            let built =
-                build_machine(&cfg2, &gui_waiter).and_then(|(machine, serial_input, entry)| {
-                    let mut backend = pick_backend(&cfg2.accel)?;
-                    eprintln!("[rqem] backend: {}", backend.name());
-                    let queue = Arc::clone(&serial_input);
-                    std::thread::spawn(move || {
-                        use std::io::Read;
-                        let mut stdin = io::stdin().lock();
-                        let mut buf = [0u8; 256];
-                        loop {
-                            match stdin.read(&mut buf) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    queue.lock().unwrap().extend(buf[..n].iter().copied());
-                                }
+            let cfg2 = RunConfig {
+                disk: vm.disk,
+                cdrom: vm.cdrom,
+                memory_mib: vm.memory_mib,
+                net: if vm.net { "user".into() } else { "none".into() },
+                audio: vm.audio,
+                ..Default::default()
+            };
+            let built = build_machine(&cfg2, &gui_waiter, &stop_bg).and_then(|bm| {
+                let BuiltMachine {
+                    machine,
+                    serial_input,
+                    entry,
+                    slirp_join: s_join,
+                } = bm;
+                *slirp_bg.lock().unwrap() = s_join;
+                let mut backend = pick_backend(&cfg2.accel)?;
+                eprintln!("[rqem] backend: {}", backend.name());
+                cancel_bg.store(backend.cancel_handle(), Ordering::Relaxed);
+                let queue = Arc::clone(&serial_input);
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut stdin = io::stdin().lock();
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                queue.lock().unwrap().extend(buf[..n].iter().copied());
                             }
                         }
-                    });
-                    let opts = RunOptions {
-                        entry,
-                        ..Default::default()
-                    };
-                    let _join = handle.spawn_blocking(move || {
-                        let mut machine = machine;
-                        backend.run(&mut machine, &opts)
-                    });
-                    Ok(())
+                    }
                 });
+                let opts = RunOptions {
+                    entry,
+                    stop: Arc::clone(&stop_bg),
+                    ..Default::default()
+                };
+                let join = handle.spawn_blocking(move || {
+                    let mut machine = machine;
+                    backend.run(&mut machine, &opts)
+                });
+                *vcpu_bg.lock().unwrap() = Some(join);
+                Ok(())
+            });
             if let Err(e) = built {
                 eprintln!("[rqem] launcher VM failed to start: {e}");
-                std::process::exit(1);
             }
         });
         rqem_ui::run_gui(
@@ -546,9 +583,31 @@ async fn main() -> ExitCode {
                 tx,
             },
         );
+        stop.store(true, Ordering::Relaxed);
+        let ch = cancel_handle.load(Ordering::Relaxed);
+        if ch != 0 {
+            #[cfg(target_os = "windows")]
+            rqem_accel::whpx::cancel_partition(ch);
+        }
+        let _ = launcher_thread.join();
+        let vcpu_handle = vcpu_join.lock().unwrap().take();
+        if let Some(j) = vcpu_handle {
+            let _ = j.await;
+        }
+        let slirp_handle = slirp_join.lock().unwrap().take();
+        if let Some(j) = slirp_handle {
+            let _ = j.join();
+        }
+        return ExitCode::SUCCESS;
     }
 
-    let (machine, serial_input, entry) = match build_machine(&cfg, &gui) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let BuiltMachine {
+        machine,
+        serial_input,
+        entry,
+        slirp_join,
+    } = match build_machine(&cfg, &gui, &stop) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -559,13 +618,16 @@ async fn main() -> ExitCode {
     let mut backend = match pick_backend(&cfg.accel) {
         Ok(b) => b,
         Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            if let Some(j) = slirp_join {
+                let _ = j.join();
+            }
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
     eprintln!("[rqem] backend: {}", backend.name());
 
-    let stop = Arc::new(AtomicBool::new(false));
     let opts = RunOptions {
         max_exits: cfg.max_exits,
         stop: Arc::clone(&stop),
@@ -591,12 +653,20 @@ async fn main() -> ExitCode {
                 }
             }
         });
-        let _run_join = tokio::task::spawn_blocking(move || {
+        let run_join = tokio::task::spawn_blocking(move || {
             let mut machine = machine;
             backend.run(&mut machine, &opts)
         });
         eprintln!("[rqem] GUI mode (close the window to quit, --nographic for headless)");
         rqem_ui::run_gui(gui, rqem_ui::GuiMode::Direct);
+        stop.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        rqem_accel::whpx::cancel_partition(cancel_handle);
+        let _ = run_join.await;
+        if let Some(j) = slirp_join {
+            let _ = j.join();
+        }
+        return ExitCode::SUCCESS;
     }
 
     // stdin -> serial RX queue (never blocks the vCPU thread).
@@ -638,6 +708,10 @@ async fn main() -> ExitCode {
 
     stdin_task.abort();
     ctrlc_task.abort();
+    stop.store(true, Ordering::Relaxed);
+    if let Some(j) = slirp_join {
+        let _ = j.join();
+    }
 
     match run_result {
         Ok(Ok(stats)) => {
