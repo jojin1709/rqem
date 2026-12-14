@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "rqem-core",
+    "rqem-block",
+    "rqem-devices",
+    "rqem-tcg",
+    "rqem-accel",
+    "rqem-net",
+    "rqem-ui",
+    "rqem-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+authors = ["Jojin John"]
+repository = "https://github.com"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.dependencies]
+rqem-core = { path = "rqem-core" }
+rqem-block = { path = "rqem-block" }
+rqem-devices = { path = "rqem-devices" }
+rqem-tcg = { path = "rqem-tcg" }
+rqem-accel = { path = "rqem-accel" }
+rqem-ui = { path = "rqem-ui" }
+rqem-net = { path = "rqem-net" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

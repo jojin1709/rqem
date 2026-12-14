@@ -1,0 +1,734 @@
+//! `rqem` CLI — composition root.
+//!
+//! Builds the [`Machine`] (RAM + chipset devices), loads BIOS firmware,
+//! picks the execution backend (WHPX on Windows, TCG interpreter fallback),
+//! and runs. Host interaction that must not block the vCPU thread — stdin
+//! feeding the serial queue, Ctrl-C cancellation — runs as tokio tasks /
+//! a blocking pool, the Rust analogue of QEMU's chardev backend threads.
+//!
+//! Copyright (C) 2026 Jojin John — Licensed under GPL-2.0-or-later (see LICENSE).
+
+// Release builds are GUI-subsystem: double-clicking rqem.exe opens only
+// the native window, no console. Console-attached flags (--nographic,
+// --help, --version) re-attach to the parent console in main() below.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use rqem_accel::{
+    create_backend, whpx_available, HypervisorBackend, InterpreterBackend, RunOptions,
+};
+use rqem_core::Machine;
+use rqem_devices::serial::InputQueue;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::AsyncReadExt;
+
+const USAGE: &str = "\
+RQEM (Rust Quick Emulator) v0.1 — x86_64 system emulation, inspired by QEMU 11.1.94
+
+USAGE:
+    rqem run [OPTIONS]
+
+OPTIONS:
+    --bios <path>        Legacy BIOS image (default: firmware/bios-256k.bin).
+                         Loaded at the top of the 1 MiB window, reset at F000:FFF0.
+    --disk <path>        Disk image (raw or qcow2): virtio-blk PCI device.
+    --cdrom <path>       CD-ROM ISO image: read-only virtio-blk PCI device.
+    --kernel <path>      Linux bzImage: direct protected-mode boot (protocol >= 2.06),
+                         bypassing BIOS. See rqem-core::linux_boot.
+    --initrd <path>      Initramfs image (cpio.gz), loaded at top of RAM.
+    --append <string>    Kernel command line (default:
+                         console=ttyS0 earlyprintk=serial,ttyS0,115200).
+    --nographic          Headless serial-only mode (no GUI window).
+    --net <mode>         user (default): virtio-net + SLIRP NAT (10.0.2.15 guest).
+                         none: no network device.
+    --audio <mode>       on (default): AC97 + host output via cpal, null-sink
+                         fallback. none: no audio device.
+    --version            Print version and exit.
+    --memory-mib <n>     Guest RAM in MiB (default: 128).
+    --accel <name>       auto (default) | whpx | tcg
+    --max-exits <n>      Stop after n exits (whpx) / instructions (tcg). For smoke tests.
+    -v, --verbose        Log early VM exits and device traffic.
+    -h, --help           This text.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunConfig {
+    pub bios: Option<PathBuf>,
+    pub disk: Option<PathBuf>,
+    pub cdrom: Option<PathBuf>,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub append: Option<String>,
+    pub memory_mib: u64,
+    pub accel: String,
+    pub max_exits: Option<u64>,
+    pub verbose: bool,
+    pub nographic: bool,
+    pub net: String,
+    pub audio: bool,
+}
+
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlyprintk=serial,ttyS0,115200";
+
+impl RunConfig {
+    pub fn cmdline(&self) -> String {
+        self.append
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CMDLINE.to_string())
+    }
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            bios: None,
+            disk: None,
+            cdrom: None,
+            kernel: None,
+            initrd: None,
+            append: None,
+            memory_mib: 128,
+            accel: "auto".to_string(),
+            max_exits: None,
+            verbose: false,
+            nographic: false,
+            net: "user".to_string(),
+            audio: true,
+        }
+    }
+}
+
+pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
+    // args[0] is the binary name in test harnesses; CLI passes env::args skip(1)-style vec.
+    let mut cfg = RunConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        let take_value = |i: &mut usize, flag: &str| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match a.as_str() {
+            "--bios" => cfg.bios = Some(PathBuf::from(take_value(&mut i, "--bios")?)),
+            "--disk" => cfg.disk = Some(PathBuf::from(take_value(&mut i, "--disk")?)),
+            "--cdrom" => cfg.cdrom = Some(PathBuf::from(take_value(&mut i, "--cdrom")?)),
+            "--kernel" => cfg.kernel = Some(PathBuf::from(take_value(&mut i, "--kernel")?)),
+            "--initrd" => cfg.initrd = Some(PathBuf::from(take_value(&mut i, "--initrd")?)),
+            "--append" => cfg.append = Some(take_value(&mut i, "--append")?),
+            "--accel" => cfg.accel = take_value(&mut i, "--accel")?,
+            "--memory-mib" => {
+                let v = take_value(&mut i, "--memory-mib")?;
+                cfg.memory_mib = v.parse().map_err(|_| format!("bad --memory-mib '{v}'"))?;
+            }
+            "--max-exits" => {
+                let v = take_value(&mut i, "--max-exits")?;
+                cfg.max_exits = Some(v.parse().map_err(|_| format!("bad --max-exits '{v}'"))?);
+            }
+            "-v" | "--verbose" => cfg.verbose = true,
+            "--nographic" => cfg.nographic = true,
+            "--net" => {
+                let v = take_value(&mut i, "--net")?;
+                if v != "user" && v != "none" {
+                    return Err(format!("bad --net '{v}' (expected user or none)"));
+                }
+                cfg.net = v;
+            }
+            "--audio" => {
+                let v = take_value(&mut i, "--audio")?;
+                cfg.audio = match v.as_str() {
+                    "on" => true,
+                    "none" | "off" => false,
+                    _ => return Err(format!("bad --audio '{v}' (expected on or none)")),
+                };
+            }
+            "-h" | "--help" => return Err("help".to_string()),
+            other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+fn default_bios_path() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("firmware/bios-256k.bin")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("firmware/bios-256k.bin"));
+            candidates.push(dir.join("../firmware/bios-256k.bin"));
+        }
+    }
+    candidates.push(PathBuf::from("pc-bios/bios-256k.bin"));
+    // Release layout: <root>/target/release/rqem.exe -> <root>/firmware/
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../../firmware/bios-256k.bin"));
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn build_machine(
+    cfg: &RunConfig,
+    gui: &rqem_ui::GuiResources,
+) -> Result<(Machine, InputQueue, rqem_core::EntryPoint), String> {
+    let ram_bytes = (cfg.memory_mib * 1024 * 1024) as usize;
+    if ram_bytes < 1024 * 1024 {
+        return Err("--memory-mib must be at least 1".into());
+    }
+    let mut machine = Machine::new(ram_bytes);
+    let extended_kb = ((ram_bytes - 1024 * 1024) / 1024) as u32;
+
+    // Serial COM1 -> stdout; keep the input handle for the stdin pump.
+    let serial = rqem_devices::Serial16550::new(Box::new(io::stdout()));
+    let serial_input = serial.input_handle();
+    machine.register_pio(0x3F8, 8, Box::new(serial));
+
+    // SeaBIOS debugcon (0x402 in the QEMU-shipped bios-256k.bin) -> stdout.
+    machine.register_pio(
+        rqem_devices::DEBUGCON_PORT,
+        1,
+        Box::new(rqem_devices::DebugCon::new(Box::new(io::stdout()))),
+    );
+    // Bochs/E9 debug port, also to stdout.
+    machine.register_pio(
+        0xE9,
+        1,
+        Box::new(rqem_devices::DebugCon::new(Box::new(io::stdout()))),
+    );
+
+    let pit = rqem_devices::Pit8253::new();
+    machine.register_pio(0x61, 1, Box::new(pit.speaker_port()));
+    machine.register_pio(0x40, 4, Box::new(pit));
+    machine.register_pio(0x20, 2, Box::new(rqem_devices::Pic8259Pair::default()));
+    machine.register_pio(0xA0, 2, Box::new(rqem_devices::Pic8259Pair::default()));
+    machine.register_pio(0x70, 2, Box::new(rqem_devices::CmosRtc::new(extended_kb)));
+    // One 8042 controller spanning 0x60..0x64 (speaker port 0x61 above is
+    // registered first, so Machine's first-match dispatch keeps it PIT's).
+    let ps2 = rqem_devices::Ps2Controller::from_handle(Arc::clone(&gui.ps2));
+    machine.register_pio(0x60, 5, Box::new(ps2));
+
+    // VGA: shared state comes from the caller (GUI creates it up front so
+    // the launcher can render before any machine exists).
+    let vga_state = Arc::clone(&gui.vga);
+    machine.add_memory_hole(0xA_0000, 0x2_0000);
+    machine.register_mmio(
+        0xA_0000,
+        0x2_0000,
+        Box::new(rqem_devices::VgaLegacyWindow {
+            state: Arc::clone(&vga_state),
+        }),
+    );
+    machine.register_pio(
+        0x1CE,
+        2,
+        Box::new(rqem_devices::VgaDevice::new(Arc::clone(&vga_state))),
+    );
+    machine.register_pio(
+        0x3B0,
+        0x30,
+        Box::new(rqem_devices::VgaDevice::new(Arc::clone(&vga_state))),
+    );
+    // One PCI bus behind CF8/CFC, ECAM, and the MMIO aperture router.
+    let pci_bus = Arc::new(Mutex::new(rqem_devices::PciBus::new()));
+    machine.register_pio(
+        0xCF8,
+        8,
+        Box::new(rqem_devices::PciHostBridge::with_bus(Arc::clone(&pci_bus))),
+    );
+    machine.register_mmio(
+        rqem_devices::pci::PCI_MMIO_APERTURE_BASE,
+        rqem_devices::pci::PCI_MMIO_APERTURE_SIZE,
+        Box::new(rqem_devices::PciMmioRouter::new(Arc::clone(&pci_bus))),
+    );
+    machine.register_mmio(
+        rqem_devices::pci::PCI_ECAM_BASE,
+        0x1000_0000,
+        Box::new(rqem_devices::PcieRootComplex::with_bus(
+            rqem_devices::pci::PCI_ECAM_BASE,
+            Arc::clone(&pci_bus),
+        )),
+    );
+    machine.register_mmio(
+        rqem_devices::ioapic::IOAPIC_BASE,
+        0x1000,
+        Box::new(rqem_devices::IoApic::new()),
+    );
+    {
+        let (dev, fb_bar, reg_bar) = pci_bus
+            .lock()
+            .unwrap()
+            .add_vga(Arc::clone(&vga_state))
+            .map_err(|e| format!("adding VGA: {e}"))?;
+        eprintln!("[rqem] vga-pci at 00:{dev:02x}.0 FB BAR0={fb_bar:#x} REGS BAR2={reg_bar:#x}");
+    }
+    if cfg.net == "user" {
+        let (slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        let handle = slirp.spawn();
+        let (dev, bar) = pci_bus
+            .lock()
+            .unwrap()
+            .add_virtio_net(handle, rqem_net::DEFAULT_GUEST_MAC)
+            .map_err(|e| format!("adding virtio-net: {e}"))?;
+        eprintln!(
+            "[rqem] virtio-net-pci at 00:{dev:02x}.0 BAR0={bar:#x} mac=52:54:00:12:34:56 (SLIRP gateway 10.0.2.2, guest 10.0.2.15)"
+        );
+    }
+    if cfg.audio {
+        let sink: rqem_devices::SharedSink = match rqem_devices::CpalSink::try_new() {
+            Ok(s) => {
+                eprintln!("[rqem] audio: cpal ({})", rqem_devices::AudioSink::name(&s));
+                Arc::new(Mutex::new(s))
+            }
+            Err(e) => {
+                eprintln!("[rqem] audio: cpal unavailable ({e}), using null sink");
+                Arc::new(Mutex::new(rqem_devices::NullSink::new()))
+            }
+        };
+        let ac97_state = Arc::new(Mutex::new(rqem_devices::Ac97State::new(sink)));
+        machine.register_pio(
+            rqem_devices::ac97::AC97_IO_BAR_ADDR,
+            0x100,
+            Box::new(rqem_devices::Ac97MixerPort {
+                state: Arc::clone(&ac97_state),
+                base: rqem_devices::ac97::AC97_IO_BAR_ADDR,
+            }),
+        );
+        let (dev, bar) = pci_bus
+            .lock()
+            .unwrap()
+            .add_ac97(ac97_state)
+            .map_err(|e| format!("adding AC97: {e}"))?;
+        eprintln!(
+            "[rqem] ac97 at 00:{dev:02x}.0 BM BAR1={bar:#x} MIXER IO={:#x}",
+            rqem_devices::ac97::AC97_IO_BAR_ADDR
+        );
+    }
+    // Entry point: direct Linux bzImage boot if --kernel, else BIOS reset.
+    let entry = if let Some(kernel_path) = &cfg.kernel {
+        let kernel = std::fs::read(kernel_path)
+            .map_err(|e| format!("cannot read kernel {}: {e}", kernel_path.display()))?;
+        let initrd = match &cfg.initrd {
+            Some(p) => Some(
+                std::fs::read(p).map_err(|e| format!("cannot read initrd {}: {e}", p.display()))?,
+            ),
+            None => None,
+        };
+        let cmdline = cfg.cmdline();
+        let loaded =
+            rqem_core::linux_boot::load_linux(&mut machine, &kernel, initrd.as_deref(), &cmdline)
+                .map_err(|e| format!("loading kernel {}: {e}", kernel_path.display()))?;
+        {
+            eprintln!(
+                "[rqem] linux bzImage {} (protocol {:#x}): payload {} bytes at {:#x}, boot_params at {:#x}, cmdline {:?}, initrd {:?}",
+                kernel_path.display(),
+                loaded.header.protocol,
+                loaded.kernel_len,
+                loaded.kernel_addr,
+                loaded.entry.boot_params,
+                cmdline,
+                loaded.initrd_addr,
+            );
+        }
+        rqem_core::EntryPoint::Linux(loaded.entry)
+    } else {
+        if cfg.initrd.is_some() {
+            return Err("--initrd requires --kernel".to_string());
+        }
+        if cfg.append.is_some() {
+            eprintln!("[rqem] warning: --append ignored without --kernel");
+        }
+        let bios_path = match &cfg.bios {
+            Some(p) => p.clone(),
+            None => default_bios_path().ok_or_else(|| {
+                "no BIOS found: pass --bios <path> or place bios-256k.bin in ./firmware/"
+                    .to_string()
+            })?,
+        };
+        let image = std::fs::read(&bios_path)
+            .map_err(|e| format!("cannot read BIOS {}: {e}", bios_path.display()))?;
+        let gpa = machine
+            .load_legacy_bios(&image)
+            .map_err(|e| format!("loading BIOS {}: {e}", bios_path.display()))?;
+        if cfg.verbose {
+            eprintln!(
+                "[rqem] loaded BIOS {} ({} bytes) at GPA {gpa:#x}, reset vector {:#x}",
+                bios_path.display(),
+                image.len(),
+                rqem_core::vcpu::RESET_VECTOR_LINEAR
+            );
+        }
+        rqem_core::EntryPoint::BiosReset
+    };
+
+    // Attach virtio-blk PCI devices (BARs pre-assigned in the aperture;
+    // guests may reprogram them via config space).
+    if let Some(disk_path) = &cfg.disk {
+        let backend = rqem_block::open_image(disk_path)
+            .map_err(|e| format!("opening disk {}: {e}", disk_path.display()))?;
+        eprintln!(
+            "[rqem] disk {} opened ({} bytes)",
+            disk_path.display(),
+            backend.size_bytes()
+        );
+        let (dev, bar) = pci_bus
+            .lock()
+            .unwrap()
+            .add_virtio_blk(backend, false, "RQEM-HDD-0001")
+            .map_err(|e| format!("adding virtio-blk for {}: {e}", disk_path.display()))?;
+        eprintln!("[rqem] virtio-blk-pci at 00:{dev:02x}.0 BAR0={bar:#x}");
+    }
+    if let Some(cdrom_path) = &cfg.cdrom {
+        let backend = rqem_block::open_image_readonly(cdrom_path)
+            .map_err(|e| format!("opening cdrom {}: {e}", cdrom_path.display()))?;
+        eprintln!(
+            "[rqem] cdrom {} opened read-only ({} bytes)",
+            cdrom_path.display(),
+            backend.size_bytes()
+        );
+        let (dev, bar) = pci_bus
+            .lock()
+            .unwrap()
+            .add_virtio_blk(backend, true, "RQEM-CDROM-0001")
+            .map_err(|e| format!("adding virtio-blk cdrom {}: {e}", cdrom_path.display()))?;
+        eprintln!("[rqem] virtio-blk-pci (cdrom) at 00:{dev:02x}.0 BAR0={bar:#x}");
+    }
+
+    Ok((machine, serial_input, entry))
+}
+
+fn pick_backend(kind: &str) -> Result<Box<dyn HypervisorBackend>, String> {
+    match kind {
+        "auto" => {
+            let (available, diag) = whpx_available();
+            if available {
+                if let Ok(b) = create_backend("whpx") {
+                    return Ok(b);
+                }
+            }
+            eprintln!("[rqem] WHPX unavailable ({diag}); falling back to TCG interpreter");
+            Ok(Box::new(InterpreterBackend))
+        }
+        other => create_backend(other),
+    }
+}
+
+/// Show the graphical launcher when launched with no boot arguments
+/// (double-click, bare `run`): no explicit disk/cdrom/kernel/nographic.
+fn should_show_launcher(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    if args[0] != "run" {
+        return false;
+    }
+    !args[1..].iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--disk" | "--cdrom" | "--kernel" | "--nographic"
+        )
+    })
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Release builds are GUI-subsystem (no console): re-attach to the
+    // parent console (PowerShell/terminal) when console flags are used,
+    // before anything prints. No-op/fails silently when there is none.
+    #[cfg(windows)]
+    if argv.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--nographic" | "--help" | "--version" | "-h" | "-V"
+        )
+    }) {
+        // ATTACH_PARENT_PROCESS = 0xFFFF_FFFF
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(u32::MAX);
+        }
+    }
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
+        println!("rqem {}", env!("CARGO_PKG_VERSION"));
+        println!("Developed by Jojin John");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(argv.first().map(String::as_str), Some("-h" | "--help")) {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let launcher = should_show_launcher(&argv);
+    if !launcher && matches!(argv.first().map(String::as_str), Some(s) if s != "run") {
+        eprintln!("unknown subcommand '{}'\n\n{USAGE}", argv[0]);
+        return ExitCode::from(2);
+    }
+    let cfg = if launcher {
+        RunConfig::default()
+    } else {
+        match parse_args(&argv[1..]) {
+            Ok(c) => c,
+            Err(e) if e == "help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("error: {e}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    // Shared peripherals exist before any machine: the launcher renders
+    // into this framebuffer and queues input into this PS/2 state; the
+    // machine built later (directly or from the launcher) adopts them.
+    let gui = rqem_ui::GuiResources {
+        framebuffer: Arc::new(std::sync::RwLock::new(rqem_devices::Framebuffer::new(
+            640, 400,
+        ))),
+        vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
+        ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+    };
+
+    if launcher {
+        let (tx, rx) = std::sync::mpsc::channel::<rqem_ui::VmConfig>();
+        let gui_waiter = gui.clone();
+        let handle = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let Ok(vm) = rx.recv() else { return };
+            let mut cfg2 = RunConfig::default();
+            cfg2.disk = vm.disk;
+            cfg2.cdrom = vm.cdrom;
+            cfg2.memory_mib = vm.memory_mib;
+            cfg2.net = if vm.net { "user".into() } else { "none".into() };
+            cfg2.audio = vm.audio;
+            let built =
+                build_machine(&cfg2, &gui_waiter).and_then(|(machine, serial_input, entry)| {
+                    let mut backend = pick_backend(&cfg2.accel)?;
+                    eprintln!("[rqem] backend: {}", backend.name());
+                    let queue = Arc::clone(&serial_input);
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut stdin = io::stdin().lock();
+                        let mut buf = [0u8; 256];
+                        loop {
+                            match stdin.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    queue.lock().unwrap().extend(buf[..n].iter().copied());
+                                }
+                            }
+                        }
+                    });
+                    let opts = RunOptions {
+                        entry,
+                        ..Default::default()
+                    };
+                    let _join = handle.spawn_blocking(move || {
+                        let mut machine = machine;
+                        backend.run(&mut machine, &opts)
+                    });
+                    Ok(())
+                });
+            if let Err(e) = built {
+                eprintln!("[rqem] launcher VM failed to start: {e}");
+                std::process::exit(1);
+            }
+        });
+        rqem_ui::run_gui(
+            gui,
+            rqem_ui::GuiMode::Launcher {
+                defaults: rqem_ui::LauncherDefaults::default(),
+                tx,
+            },
+        );
+    }
+
+    let (machine, serial_input, entry) = match build_machine(&cfg, &gui) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut backend = match pick_backend(&cfg.accel) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("[rqem] backend: {}", backend.name());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        max_exits: cfg.max_exits,
+        stop: Arc::clone(&stop),
+        verbose: cfg.verbose,
+        entry,
+    };
+    let cancel_handle = backend.cancel_handle();
+
+    if !cfg.nographic {
+        // GUI mode: vCPU on a blocking thread, std stdin pump thread,
+        // winit event loop on this (main) thread until the window closes.
+        let queue = Arc::clone(&serial_input);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        queue.lock().unwrap().extend(buf[..n].iter().copied());
+                    }
+                }
+            }
+        });
+        let _run_join = tokio::task::spawn_blocking(move || {
+            let mut machine = machine;
+            backend.run(&mut machine, &opts)
+        });
+        eprintln!("[rqem] GUI mode (close the window to quit, --nographic for headless)");
+        rqem_ui::run_gui(gui, rqem_ui::GuiMode::Direct);
+    }
+
+    // stdin -> serial RX queue (never blocks the vCPU thread).
+    let stdin_task = {
+        let queue = Arc::clone(&serial_input);
+        tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdin.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut q = queue.lock().unwrap();
+                        q.extend(buf[..n].iter().copied());
+                    }
+                }
+            }
+        })
+    };
+
+    // Ctrl-C -> cooperative stop (+ WHPX cancel so a long VM run unwraps).
+    let ctrlc_task = {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop.store(true, Ordering::Relaxed);
+                #[cfg(target_os = "windows")]
+                rqem_accel::whpx::cancel_partition(cancel_handle);
+                eprintln!("\n[rqem] Ctrl-C: stopping guest...");
+            }
+        })
+    };
+
+    let run_result = tokio::task::spawn_blocking(move || {
+        let mut machine = machine;
+        backend.run(&mut machine, &opts)
+    })
+    .await;
+
+    stdin_task.abort();
+    ctrlc_task.abort();
+
+    match run_result {
+        Ok(Ok(stats)) => {
+            eprintln!(
+                "[rqem] stopped: {} (exits={}, io={}, mmio={}, cpuid={}, msr={}, instructions={})",
+                stats.end_reason,
+                stats.exits,
+                stats.io_exits,
+                stats.mmio_exits,
+                stats.cpuid_exits,
+                stats.msr_exits,
+                stats.instructions
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(Err(e)) => {
+            eprintln!("error: guest run failed: {e}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("error: backend task panicked/failed to join: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_defaults_and_flags() {
+        let cfg = parse_args(&[]).unwrap();
+        assert_eq!(cfg.memory_mib, 128);
+        assert_eq!(cfg.accel, "auto");
+        assert_eq!(cfg.net, "user");
+        assert!(cfg.audio);
+        assert!(!cfg.nographic);
+
+        let cfg = parse_args(&[
+            "--bios".into(),
+            "firmware/bios-256k.bin".into(),
+            "--memory-mib".into(),
+            "512".into(),
+            "--accel".into(),
+            "whpx".into(),
+            "--max-exits".into(),
+            "1000".into(),
+            "--kernel".into(),
+            "bzImage".into(),
+            "--initrd".into(),
+            "initramfs.cpio.gz".into(),
+            "--append".into(),
+            "console=ttyS0 panic=-1".into(),
+            "--net".into(),
+            "none".into(),
+            "--audio".into(),
+            "none".into(),
+            "-v".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg.memory_mib, 512);
+        assert_eq!(cfg.accel, "whpx");
+        assert_eq!(cfg.max_exits, Some(1000));
+        assert!(cfg.verbose);
+        assert_eq!(cfg.cmdline(), "console=ttyS0 panic=-1");
+        assert_eq!(cfg.net, "none");
+        assert!(!cfg.audio);
+        assert_eq!(cfg.initrd.unwrap().to_string_lossy(), "initramfs.cpio.gz");
+
+        // Default cmdline when --append omitted.
+        let cfg = parse_args(&["--kernel".into(), "bzImage".into()]).unwrap();
+        assert_eq!(cfg.cmdline(), DEFAULT_CMDLINE);
+    }
+
+    #[test]
+    fn parse_errors_on_unknown() {
+        assert!(parse_args(&["--nope".into()]).is_err());
+        assert!(parse_args(&["--bios".into()]).is_err());
+    }
+
+    #[test]
+    fn launcher_decision() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(should_show_launcher(&v(&[])), "no args -> launcher");
+        assert!(should_show_launcher(&v(&["run"])), "bare run -> launcher");
+        assert!(!should_show_launcher(&v(&["run", "--disk", "a.img"])));
+        assert!(!should_show_launcher(&v(&["run", "--cdrom", "a.iso"])));
+        assert!(!should_show_launcher(&v(&["run", "--kernel", "bz"])));
+        assert!(!should_show_launcher(&v(&["run", "--nographic"])));
+        assert!(!should_show_launcher(&v(&["bogus"])));
+        assert!(!should_show_launcher(&v(&["--help"])));
+    }
+}

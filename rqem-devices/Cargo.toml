@@ -1,0 +1,17 @@
+[package]
+name = "rqem-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RQEM devices: 16550 UART, PIT, 8259 PIC, CMOS, PS/2, PCI host bridge, VirtIO queues/blk"
+
+[dependencies]
+rqem-core.workspace = true
+rqem-block.workspace = true
+rqem-net.workspace = true
+cpal = "0.15"
+
+[lints]
+workspace = true

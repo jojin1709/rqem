@@ -1,0 +1,28 @@
+[package]
+name = "rqem-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RQEM command line driver: rqem run --bios ... --disk ... --accel whpx|tcg"
+
+[[bin]]
+name = "rqem"
+path = "src/main.rs"
+
+[dependencies]
+rqem-core.workspace = true
+rqem-block.workspace = true
+rqem-devices.workspace = true
+rqem-tcg.workspace = true
+rqem-accel.workspace = true
+rqem-ui.workspace = true
+rqem-net.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Console"] }
+
+[lints]
+workspace = true

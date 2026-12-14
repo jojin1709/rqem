@@ -1,0 +1,24 @@
+[package]
+name = "rqem-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RQEM user-mode NAT (SLIRP) network stack: smoltcp gateway 10.0.2.2, DHCP, TCP/UDP proxying over std::net"
+
+[dependencies]
+smoltcp = { version = "0.11", default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "socket-raw",
+    "socket-udp",
+    "socket-tcp",
+    "socket-icmp",
+] }
+
+[lints]
+workspace = true

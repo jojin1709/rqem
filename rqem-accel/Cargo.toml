@@ -1,0 +1,18 @@
+[package]
+name = "rqem-accel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RQEM execution backends: Windows Hypervisor Platform (WHPX) and TCG interpreter fallback"
+
+[dependencies]
+rqem-core.workspace = true
+rqem-tcg.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Hypervisor"] }
+
+[lints]
+workspace = true

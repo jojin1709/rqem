@@ -1,0 +1,19 @@
+# Build output
+/target
+**/*.rs.bk
+
+# Disk / media images (never commit dumps)
+*.qcow2
+*.iso
+*.img
+*.raw
+
+# OS / IDE noise
+.DS_Store
+.vscode/
+.idea/
+
+# Firmware binaries shipped with the repo: always tracked
+!firmware/bios-256k.bin
+!firmware/vgabios-stdvga.bin
+!firmware/edk2-x86_64-code.fd

@@ -1,0 +1,794 @@
+//! `rqem-net` — pure-Rust user-mode NAT (SLIRP) stack for RQEM guests.
+//!
+//! Modelled on QEMU `-netdev user` addressing:
+//! - gateway `10.0.2.2/24` (also answers ARP/ICMP via smoltcp),
+//! - guest `10.0.2.15` assigned by the built-in DHCP server below,
+//! - DNS proxy endpoint `10.0.2.3` forwarded to the host resolver
+//!   (`8.8.8.8` in v0.1).
+//!
+//! Architecture: a [`smoltcp`] `Interface` on an Ethernet channel device.
+//! The virtio-net device pushes guest TX frames into `to_stack` and pops
+//! delivered frames from `from_stack` (both shared queues). A poller
+//! thread runs `Slirp::poll`.
+//!
+//! NAT: smoltcp sockets cannot spoof source IPs, so outbound flows are
+//! handled by *sniffing* first packets on raw sockets: on a new TCP SYN
+//! (or first UDP datagram) to a non-local destination we add the remote
+//! IP as a secondary interface address, bind a smoltcp socket to that
+//! (IP, port), re-feed the original frame, and bridge the socket to a
+//! host `std::net` stream/socket. Secondary addresses are not removed
+//! in v0.1 (bounded by distinct remote IPs; documented leak).
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{raw, tcp, udp};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion,
+    Ipv4Address,
+};
+
+pub fn gateway_ip() -> Ipv4Address {
+    Ipv4Address::new(10, 0, 2, 2)
+}
+pub fn guest_ip() -> Ipv4Address {
+    Ipv4Address::new(10, 0, 2, 15)
+}
+pub fn dns_ip() -> Ipv4Address {
+    Ipv4Address::new(10, 0, 2, 3)
+}
+pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
+pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+pub type FrameQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
+
+fn frame_queue() -> FrameQueue {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+/// Host-side handles shared with the virtio-net device.
+#[derive(Clone)]
+pub struct SlirpHandle {
+    /// Guest TX frames -> stack.
+    pub to_stack: FrameQueue,
+    /// Stack replies -> guest RX.
+    pub from_stack: FrameQueue,
+}
+
+impl SlirpHandle {
+    pub fn guest_transmit(&self, frame: Vec<u8>) {
+        self.to_stack.lock().unwrap().push_back(frame);
+    }
+    pub fn guest_receive(&self) -> Option<Vec<u8>> {
+        self.from_stack.lock().unwrap().pop_front()
+    }
+}
+
+// --- smoltcp channel device -------------------------------------------------
+
+struct ChanDev {
+    inbox: FrameQueue,
+    outbox: FrameQueue,
+}
+
+struct RxTok(Vec<u8>);
+impl RxToken for RxTok {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, f: F) -> R {
+        f(&mut self.0)
+    }
+}
+
+struct TxTok {
+    buf: Vec<u8>,
+    outbox: FrameQueue,
+}
+impl TxToken for TxTok {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let TxTok { mut buf, outbox } = self;
+        let r = f(&mut buf[..len]);
+        buf.truncate(len);
+        outbox.lock().unwrap().push_back(buf);
+        r
+    }
+}
+
+impl Device for ChanDev {
+    type RxToken<'a> = RxTok;
+    type TxToken<'a> = TxTok;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(RxTok, TxTok)> {
+        let frame = self.inbox.lock().unwrap().pop_front()?;
+        Some((
+            RxTok(frame),
+            TxTok {
+                buf: vec![0; 1514],
+                outbox: self.outbox.clone(),
+            },
+        ))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<TxTok> {
+        Some(TxTok {
+            buf: vec![0; 1514],
+            outbox: self.outbox.clone(),
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.medium = Medium::Ethernet;
+        c.max_transmission_unit = 1500;
+        c
+    }
+}
+
+// --- sessions ---------------------------------------------------------------
+
+struct TcpSession {
+    handle: SocketHandle,
+    peer_ip: Ipv4Address,
+    peer_port: u16,
+    remote_ip: Ipv4Address,
+    remote_port: u16,
+    stream_slot: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
+    connecting: bool,
+    pending_to_guest: Vec<u8>,
+}
+
+struct UdpSession {
+    handle: SocketHandle,
+    peer_ip: Ipv4Address,
+    peer_port: u16,
+    remote_ip: Ipv4Address,
+    remote_port: u16,
+    host: UdpSocket,
+}
+
+// --- SLIRP ------------------------------------------------------------------
+
+pub struct Slirp {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dev: ChanDev,
+    handle: SlirpHandle,
+    dhcp_handle: SocketHandle,
+    raw_tcp_handle: SocketHandle,
+    raw_udp_handle: SocketHandle,
+    tcp_sessions: Vec<TcpSession>,
+    udp_sessions: Vec<UdpSession>,
+    secondary_ips: Vec<Ipv4Address>,
+    guest_mac: EthernetAddress,
+    started: StdInstant,
+}
+
+impl Slirp {
+    pub fn new(guest_mac: [u8; 6]) -> (Self, SlirpHandle) {
+        let to_stack = frame_queue();
+        let from_stack = frame_queue();
+        let handle = SlirpHandle {
+            to_stack: Arc::clone(&to_stack),
+            from_stack: Arc::clone(&from_stack),
+        };
+        let mut dev = ChanDev {
+            inbox: to_stack,
+            outbox: from_stack,
+        };
+        let cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress::from_bytes(
+            &GATEWAY_MAC,
+        )));
+        let mut iface = Interface::new(cfg, &mut dev, SmolInstant::now());
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(gateway_ip().into(), 24));
+            let _ = addrs.push(IpCidr::new(dns_ip().into(), 32));
+        });
+        let mut sockets = SocketSet::new(vec![]);
+        let dhcp = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+        );
+        let dhcp_handle = sockets.add(dhcp);
+        sockets
+            .get_mut::<udp::Socket>(dhcp_handle)
+            .bind(IpListenEndpoint {
+                addr: None,
+                port: 67,
+            })
+            .expect("bind dhcp");
+        let raw_tcp = raw::Socket::new(
+            IpVersion::Ipv4,
+            IpProtocol::Tcp,
+            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+        );
+        let raw_udp = raw::Socket::new(
+            IpVersion::Ipv4,
+            IpProtocol::Udp,
+            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+            raw::PacketBuffer::new(vec![raw::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+        );
+        let raw_tcp_handle = sockets.add(raw_tcp);
+        let raw_udp_handle = sockets.add(raw_udp);
+        let ret_handle = handle.clone();
+        (
+            Self {
+                iface,
+                sockets,
+                dev,
+                handle,
+                dhcp_handle,
+                raw_tcp_handle,
+                raw_udp_handle,
+                tcp_sessions: Vec::new(),
+                udp_sessions: Vec::new(),
+                secondary_ips: Vec::new(),
+                guest_mac: EthernetAddress::from_bytes(&guest_mac),
+                started: StdInstant::now(),
+            },
+            ret_handle,
+        )
+    }
+
+    /// Spawn the poller thread; returns immediately with a device handle.
+    pub fn spawn(self) -> SlirpHandle {
+        let handle = self.handle.clone();
+        std::thread::spawn(move || {
+            let mut slirp = self;
+            loop {
+                slirp.poll();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        handle
+    }
+
+    fn now(&self) -> SmolInstant {
+        SmolInstant::from_millis(self.started.elapsed().as_millis() as i64)
+    }
+
+    pub fn poll(&mut self) {
+        let now = self.now();
+        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+        self.serve_dhcp();
+        self.sniff_new_flows();
+        self.bridge_sessions();
+        let now = self.now();
+        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+    }
+
+    fn ensure_secondary_ip(&mut self, ip: Ipv4Address) {
+        if ip == gateway_ip() || ip == dns_ip() || self.secondary_ips.contains(&ip) {
+            return;
+        }
+        if self.secondary_ips.len() >= 64 {
+            return; // documented v0.1 cap
+        }
+        self.iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(ip.into(), 32));
+        });
+        // No explicit route needed: the secondary /32 is a local address,
+        // and replies to the guest are on-link (10.0.2.0/24).
+        self.secondary_ips.push(ip);
+    }
+
+    fn refeed(&self, ip_packet: &[u8]) {
+        // Wrap the sniffed IP packet back into an Ethernet frame so the
+        // freshly created socket sees the original SYN/first datagram.
+        let mut frame = Vec::with_capacity(14 + ip_packet.len());
+        frame.extend_from_slice(&GATEWAY_MAC);
+        frame.extend_from_slice(self.guest_mac.as_bytes());
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(ip_packet);
+        self.handle.to_stack.lock().unwrap().push_back(frame);
+    }
+
+    fn sniff_new_flows(&mut self) {
+        // --- TCP SYN sniff ---
+        loop {
+            let mut buf = vec![0u8; 2048];
+            let res = self
+                .sockets
+                .get_mut::<raw::Socket>(self.raw_tcp_handle)
+                .recv_slice(&mut buf);
+            let Ok(len) = res else { break };
+            let packet = buf[..len].to_vec();
+            let Some((src_ip, src_port, dst_ip, dst_port, syn)) = parse_tcp(&packet) else {
+                continue;
+            };
+            if !syn || dst_ip == gateway_ip() || dst_ip == dns_ip() {
+                continue;
+            }
+            if self.tcp_session_exists(src_ip, src_port, dst_ip, dst_port) {
+                continue;
+            }
+            self.ensure_secondary_ip(dst_ip);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 8192]),
+                tcp::SocketBuffer::new(vec![0; 8192]),
+            );
+            let _ = sock.listen(IpListenEndpoint {
+                addr: Some(dst_ip.into()),
+                port: dst_port,
+            });
+            let handle = self.sockets.add(sock);
+            self.tcp_sessions.push(TcpSession {
+                handle,
+                peer_ip: src_ip,
+                peer_port: src_port,
+                remote_ip: dst_ip,
+                remote_port: dst_port,
+                stream_slot: Arc::new(Mutex::new(None)),
+                connecting: true,
+                pending_to_guest: Vec::new(),
+            });
+            self.start_connect(dst_ip, dst_port, self.tcp_sessions.len() - 1);
+            self.refeed(&packet);
+        }
+        // --- UDP first-packet sniff ---
+        loop {
+            let mut buf = vec![0u8; 2048];
+            let res = self
+                .sockets
+                .get_mut::<raw::Socket>(self.raw_udp_handle)
+                .recv_slice(&mut buf);
+            let Ok(len) = res else { break };
+            let packet = buf[..len].to_vec();
+            let Some((src_ip, src_port, dst_ip, dst_port)) = parse_udp(&packet) else {
+                continue;
+            };
+            if dst_ip == gateway_ip() {
+                continue; // DHCP handled by the dedicated socket
+            }
+            if self.udp_session_exists(src_ip, src_port, dst_ip, dst_port) {
+                continue;
+            }
+            self.ensure_secondary_ip(dst_ip);
+            let mut sock = udp::Socket::new(
+                udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 2048]),
+                udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 2048]),
+            );
+            let _ = sock.bind(IpListenEndpoint {
+                addr: Some(dst_ip.into()),
+                port: dst_port,
+            });
+            let handle = self.sockets.add(sock);
+            let remote_addr: SocketAddr = if dst_ip == dns_ip() {
+                SocketAddr::from(([8, 8, 8, 8], 53))
+            } else {
+                (to_std_ipv4(dst_ip), dst_port).into()
+            };
+            let host = match UdpSocket::bind("0.0.0.0:0") {
+                Ok(s) => {
+                    let _ = s.connect(remote_addr);
+                    let _ = s.set_nonblocking(true);
+                    s
+                }
+                Err(_) => continue,
+            };
+            self.udp_sessions.push(UdpSession {
+                handle,
+                peer_ip: src_ip,
+                peer_port: src_port,
+                remote_ip: dst_ip,
+                remote_port: dst_port,
+                host,
+            });
+            self.refeed(&packet);
+        }
+    }
+
+    fn start_connect(&self, ip: Ipv4Address, port: u16, idx: usize) {
+        let slot = Arc::clone(&self.tcp_sessions[idx].stream_slot);
+        std::thread::spawn(move || {
+            let addr = SocketAddr::from((to_std_ipv4(ip), port));
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                let _ = stream.set_nonblocking(true);
+                let _ = stream.set_nodelay(true);
+                *slot.lock().unwrap() = Some(Arc::new(Mutex::new(stream)));
+            }
+        });
+    }
+
+    fn tcp_session_exists(
+        &self,
+        a_ip: Ipv4Address,
+        a_port: u16,
+        b_ip: Ipv4Address,
+        b_port: u16,
+    ) -> bool {
+        self.tcp_sessions.iter().any(|s| {
+            (s.peer_ip == a_ip
+                && s.peer_port == a_port
+                && s.remote_ip == b_ip
+                && s.remote_port == b_port)
+                || (s.peer_ip == b_ip
+                    && s.peer_port == b_port
+                    && s.remote_ip == a_ip
+                    && s.remote_port == a_port)
+        })
+    }
+
+    fn udp_session_exists(
+        &self,
+        a_ip: Ipv4Address,
+        a_port: u16,
+        b_ip: Ipv4Address,
+        b_port: u16,
+    ) -> bool {
+        self.udp_sessions.iter().any(|s| {
+            (s.peer_ip == a_ip
+                && s.peer_port == a_port
+                && s.remote_ip == b_ip
+                && s.remote_port == b_port)
+                || (s.peer_ip == b_ip
+                    && s.peer_port == b_port
+                    && s.remote_ip == a_ip
+                    && s.remote_port == a_port)
+        })
+    }
+
+    fn bridge_sessions(&mut self) {
+        // TCP bridges.
+        for i in 0..self.tcp_sessions.len() {
+            // Pick up finished connect.
+            let stream_opt = self.tcp_sessions[i].stream_slot.lock().unwrap().clone();
+            if stream_opt.is_none() {
+                continue;
+            }
+            let stream = stream_opt.unwrap();
+            // guest -> host
+            {
+                let sock = self
+                    .sockets
+                    .get_mut::<tcp::Socket>(self.tcp_sessions[i].handle);
+                let mut buf = [0u8; 8192];
+                loop {
+                    match sock.recv_slice(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut g = stream.lock().unwrap();
+                            if g.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            // host -> guest (buffered for partial sends)
+            {
+                let mut g = stream.lock().unwrap();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match g.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => self.tcp_sessions[i]
+                            .pending_to_guest
+                            .extend_from_slice(&buf[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            if !self.tcp_sessions[i].pending_to_guest.is_empty() {
+                let sock = self
+                    .sockets
+                    .get_mut::<tcp::Socket>(self.tcp_sessions[i].handle);
+                match sock.send_slice(&self.tcp_sessions[i].pending_to_guest) {
+                    Ok(n) => {
+                        self.tcp_sessions[i].pending_to_guest.drain(..n);
+                    }
+                    Err(_) => {}
+                }
+            }
+            // Close propagation: if host stream EOF and socket drained, abort.
+            // (Kept simple in v0.1: sessions live until stack GC; sockets in
+            // Closed state are left in the set.)
+        }
+        // UDP bridges.
+        for i in 0..self.udp_sessions.len() {
+            let (peer_ip, peer_port, _rip, _rport) = {
+                let s = &self.udp_sessions[i];
+                (s.peer_ip, s.peer_port, s.remote_ip, s.remote_port)
+            };
+            // guest -> host
+            {
+                let sock = self
+                    .sockets
+                    .get_mut::<udp::Socket>(self.udp_sessions[i].handle);
+                let mut buf = [0u8; 2048];
+                loop {
+                    match sock.recv_slice(&mut buf) {
+                        Ok((n, _endpoint)) => {
+                            let _ = self.udp_sessions[i].host.send(&buf[..n]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            // host -> guest
+            {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match self.udp_sessions[i].host.recv(&mut buf) {
+                        Ok(n) => {
+                            let sock = self
+                                .sockets
+                                .get_mut::<udp::Socket>(self.udp_sessions[i].handle);
+                            let _ = sock.send_slice(
+                                &buf[..n],
+                                IpEndpoint {
+                                    addr: peer_ip.into(),
+                                    port: peer_port,
+                                },
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    fn serve_dhcp(&mut self) {
+        loop {
+            let mut buf = vec![0u8; 2048];
+            let sock = self.sockets.get_mut::<udp::Socket>(self.dhcp_handle);
+            let Ok((n, _endpoint)) = sock.recv_slice(&mut buf) else {
+                break;
+            };
+            let Some(reply) = build_dhcp_reply(&buf[..n]) else {
+                continue;
+            };
+            let sock = self.sockets.get_mut::<udp::Socket>(self.dhcp_handle);
+            let _ = sock.send_slice(
+                &reply,
+                IpEndpoint {
+                    addr: Ipv4Address::BROADCAST.into(),
+                    port: 68,
+                },
+            );
+        }
+    }
+}
+
+fn to_std_ipv4(ip: Ipv4Address) -> Ipv4Addr {
+    let b = ip.as_bytes();
+    Ipv4Addr::new(b[0], b[1], b[2], b[3])
+}
+
+// --- packet parsing helpers (manual, smoltcp-version independent) ----------
+
+fn ip_payload(packet: &[u8]) -> Option<(&[u8], Ipv4Address, Ipv4Address)> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((packet[0] & 0x0F) as usize) * 4;
+    if packet.len() < ihl {
+        return None;
+    }
+    let src = Ipv4Address::new(packet[12], packet[13], packet[14], packet[15]);
+    let dst = Ipv4Address::new(packet[16], packet[17], packet[18], packet[19]);
+    Some((&packet[ihl..], src, dst))
+}
+
+fn parse_tcp(packet: &[u8]) -> Option<(Ipv4Address, u16, Ipv4Address, u16, bool)> {
+    let (seg, src, dst) = ip_payload(packet)?;
+    if seg.len() < 20 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([seg[0], seg[1]]);
+    let dport = u16::from_be_bytes([seg[2], seg[3]]);
+    let flags = seg[13];
+    let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
+    Some((src, sport, dst, dport, syn))
+}
+
+fn parse_udp(packet: &[u8]) -> Option<(Ipv4Address, u16, Ipv4Address, u16)> {
+    let (seg, src, dst) = ip_payload(packet)?;
+    if seg.len() < 8 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([seg[0], seg[1]]);
+    let dport = u16::from_be_bytes([seg[2], seg[3]]);
+    Some((src, sport, dst, dport))
+}
+
+// --- DHCP server (manual, on top of a smoltcp UDP socket bound to :67) -----
+
+fn build_dhcp_reply(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 240 || req[0] != 1 {
+        return None;
+    }
+    let xid = &req[4..8];
+    let chaddr = &req[28..44];
+    // Find message type (option 53); default to DISCOVER handling.
+    let mut msg_type = 1u8;
+    let mut i = 236usize;
+    while i < req.len() {
+        match req[i] {
+            255 => break,
+            0 => i += 1,
+            _ => {
+                if i + 1 >= req.len() {
+                    break;
+                }
+                let olen = req[i + 1] as usize;
+                if req[i] == 53 && olen >= 1 && i + 2 < req.len() {
+                    msg_type = req[i + 2];
+                }
+                i += 2 + olen;
+            }
+        }
+    }
+    let resp_type = if msg_type == 3 { 5 } else { 2 }; // REQUEST->ACK else OFFER
+    let mut out = vec![0u8; 300];
+    out[0] = 2; // BOOTREPLY
+    out[1] = 1; // htype Ethernet
+    out[2] = 6; // hlen
+    out[4..8].copy_from_slice(xid);
+    out[10..12].copy_from_slice(&[0x80, 0x00]); // flags: broadcast reply
+    out[16..20].copy_from_slice(&guest_ip().as_bytes()); // yiaddr
+    out[20..24].copy_from_slice(&gateway_ip().as_bytes()); // siaddr
+    out[28..44].copy_from_slice(chaddr);
+    out[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    let mut opts: Vec<u8> = Vec::new();
+    let mut opt = |code: u8, data: &[u8]| {
+        opts.push(code);
+        opts.push(data.len() as u8);
+        opts.extend_from_slice(data);
+    };
+    opt(53, &[resp_type]);
+    opt(54, &gateway_ip().as_bytes());
+    opt(51, &86400u32.to_be_bytes());
+    opt(1, &[255, 255, 255, 0]);
+    opt(3, &gateway_ip().as_bytes());
+    opt(6, &dns_ip().as_bytes());
+    opt(28, &[10, 0, 2, 255]);
+    opts.push(255);
+    out[240..240 + opts.len()].copy_from_slice(&opts);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut chunks = data.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if !chunks.remainder().is_empty() {
+            sum += (chunks.remainder()[0] as u32) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn eth_ip_udp_frame(
+        src_mac: [u8; 6],
+        ethertype: u16,
+        dst_mac: [u8; 6],
+        ip_packet: &[u8],
+    ) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst_mac);
+        f.extend_from_slice(&src_mac);
+        f.extend_from_slice(&ethertype.to_be_bytes());
+        f.extend_from_slice(ip_packet);
+        f
+    }
+
+    fn ipv4_packet(proto: u8, src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 20];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        let c = checksum(&p.clone());
+        p[10..12].copy_from_slice(&c.to_be_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn dhcp_discover(xid: u32, mac: [u8; 6]) -> Vec<u8> {
+        let mut d = vec![0u8; 300];
+        d[0] = 1;
+        d[1] = 1;
+        d[2] = 6;
+        d[4..8].copy_from_slice(&xid.to_be_bytes());
+        d[28..34].copy_from_slice(&mac);
+        d[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        d.extend_from_slice(&[53, 1, 1, 255]);
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&((8 + d.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&d);
+        let ip = ipv4_packet(17, [0, 0, 0, 0], [255, 255, 255, 255], &udp);
+        eth_ip_udp_frame(mac, 0x0800, [0xFF; 6], &ip)
+    }
+
+    fn poll_n(slirp: &mut Slirp, n: usize) {
+        for _ in 0..n {
+            slirp.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn dhcp_discover_gets_offer_for_guest_ip() {
+        let (mut slirp, handle) = Slirp::new(DEFAULT_GUEST_MAC);
+        handle.guest_transmit(dhcp_discover(0x1234_5678, DEFAULT_GUEST_MAC));
+        poll_n(&mut slirp, 30);
+        let reply = handle.guest_receive().expect("DHCP reply frame queued");
+        // Ethernet/IP/UDP headers then DHCP.
+        assert!(
+            &reply[0..6] == &DEFAULT_GUEST_MAC[..] || &reply[0..6] == &[0xFF; 6][..],
+            "dst = guest MAC or broadcast (DHCP broadcast reply)"
+        );
+        assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0800);
+        let ihl = ((reply[14] & 0x0F) as usize) * 4;
+        let udp_off = 14 + ihl;
+        assert_eq!(
+            u16::from_be_bytes([reply[udp_off], reply[udp_off + 1]]),
+            67,
+            "sport 67"
+        );
+        let dhcp = &reply[udp_off + 8..];
+        assert_eq!(dhcp[0], 2, "BOOTREPLY");
+        assert_eq!(
+            dhcp[4..8],
+            [0x12, 0x34, 0x56, 0x78],
+            "xid echo got {:02x?}",
+            &dhcp[4..8]
+        );
+        assert_eq!(&dhcp[16..20], &[10, 0, 2, 15], "yiaddr 10.0.2.15");
+        // Option 53 = OFFER(2) present.
+        assert!(
+            dhcp.windows(3).any(|w| w == [53, 1, 2]),
+            "OFFER option present"
+        );
+    }
+
+    #[test]
+    fn arp_who_has_gateway_gets_reply() {
+        let (mut slirp, handle) = Slirp::new(DEFAULT_GUEST_MAC);
+        // ARP request: who-has 10.0.2.2 tell 10.0.2.15
+        let mut arp = vec![0u8; 28];
+        arp[0..2].copy_from_slice(&1u16.to_be_bytes());
+        arp[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+        arp[4] = 6;
+        arp[5] = 4;
+        arp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        arp[8..14].copy_from_slice(&DEFAULT_GUEST_MAC);
+        arp[14..18].copy_from_slice(&[10, 0, 2, 15]);
+        arp[24..28].copy_from_slice(&[10, 0, 2, 2]);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xFF; 6]);
+        frame.extend_from_slice(&DEFAULT_GUEST_MAC);
+        frame.extend_from_slice(&0x0806u16.to_be_bytes());
+        frame.extend_from_slice(&arp);
+        handle.guest_transmit(frame);
+        poll_n(&mut slirp, 30);
+        let reply = handle.guest_receive().expect("ARP reply queued");
+        assert_eq!(&reply[0..6], &DEFAULT_GUEST_MAC[..]);
+        assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x0806);
+        let a = &reply[14..];
+        assert_eq!(u16::from_be_bytes([a[6], a[7]]), 2, "ARP reply opcode");
+        assert_eq!(&a[8..14], &GATEWAY_MAC[..], "sender = gateway MAC");
+        assert_eq!(&a[14..18], &[10, 0, 2, 2], "sender IP gateway");
+        assert_eq!(&a[24..28], &[10, 0, 2, 15], "target IP guest");
+    }
+}

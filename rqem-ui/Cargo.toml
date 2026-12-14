@@ -1,0 +1,17 @@
+[package]
+name = "rqem-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RQEM native Windows GUI: winit window + softbuffer presentation of the shared framebuffer, PS/2 input forwarding"
+
+[dependencies]
+rqem-devices.workspace = true
+winit = "=0.29.15"
+softbuffer = "0.4"
+rfd = "0.15"
+
+[lints]
+workspace = true
