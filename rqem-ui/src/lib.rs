@@ -447,10 +447,14 @@ fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
 /// user closes the window so the caller can shut down VM threads cleanly.
 pub fn run_gui(res: GuiResources, mode: GuiMode) {
     let event_loop = EventLoop::new().expect("winit event loop");
+    let window_icon =
+        winit::window::Icon::from_rgba(include_bytes!("../assets/icon_64.rgba").to_vec(), 64, 64)
+            .ok();
     let window = Arc::new(
         WindowBuilder::new()
             .with_title("RQEM - Rust Quick Emulator")
             .with_inner_size(winit::dpi::LogicalSize::new(880.0, 640.0))
+            .with_window_icon(window_icon)
             .build(&event_loop)
             .expect("create window"),
     );

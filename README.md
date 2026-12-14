@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.png" width="120" height="120" alt="RQEM Logo" />
+</p>
+
 <h1 align="center">RQEM</h1>
 
 <p align="center"><em>Rust Quick Emulator — pure-Rust x86_64 virtual machine monitor.</em></p>
