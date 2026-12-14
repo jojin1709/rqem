@@ -94,10 +94,14 @@ enum UiState {
     Running,
 }
 
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     BrowseDisk,
+    ClearDisk,
     BrowseCdrom,
+    ClearCdrom,
     Ram(u64),
     ToggleNet,
     ToggleAudio,
@@ -122,78 +126,94 @@ const RAM_OPTIONS: [u64; 4] = [512, 1024, 2048, 4096];
 /// Pure layout: hit rects for a given window size (used by both draw
 /// and click handling so they can never disagree).
 fn launcher_hits(w: u32, h: u32) -> Vec<(Rect, Action)> {
-    let cw = (w.saturating_sub(48)).min(620);
-    let x0 = (w - cw) / 2;
-    let browse_w = 110u32;
-    let mut v: Vec<(Rect, Action)> = Vec::new();
-    let row = |y: u32| Rect {
-        x: x0,
-        y,
-        w: cw,
-        h: 40,
-    };
-    // Values area ends before the Browse button (rows at y=170, 222).
-    let disk_row = row(170);
-    v.push((
-        Rect {
-            x: disk_row.x + disk_row.w - browse_w,
-            y: disk_row.y,
-            w: browse_w,
-            h: 40,
-        },
-        Action::BrowseDisk,
-    ));
-    let cd_row = row(222);
-    v.push((
-        Rect {
-            x: cd_row.x + cd_row.w - browse_w,
-            y: cd_row.y,
-            w: browse_w,
-            h: 40,
-        },
-        Action::BrowseCdrom,
-    ));
-    // RAM chips row y=292 h=40, 4 equal chips with 8px gaps.
+    let cw = (w.saturating_sub(80)).min(620);
+    let x0 = (w.saturating_sub(cw)) / 2;
+    let browse_w = 104u32.min(cw);
+    let clear_w = 64u32;
+    let mut v: Vec<(Rect, Action)> = vec![
+        // Disk row (y=174, h=40)
+        (
+            Rect {
+                x: x0 + cw.saturating_sub(browse_w),
+                y: 174,
+                w: browse_w,
+                h: 40,
+            },
+            Action::BrowseDisk,
+        ),
+        (
+            Rect {
+                x: x0 + cw.saturating_sub(browse_w + clear_w + 8),
+                y: 174,
+                w: clear_w,
+                h: 40,
+            },
+            Action::ClearDisk,
+        ),
+        // CD-ROM row (y=248, h=40)
+        (
+            Rect {
+                x: x0 + cw.saturating_sub(browse_w),
+                y: 248,
+                w: browse_w,
+                h: 40,
+            },
+            Action::BrowseCdrom,
+        ),
+        (
+            Rect {
+                x: x0 + cw.saturating_sub(browse_w + clear_w + 8),
+                y: 248,
+                w: clear_w,
+                h: 40,
+            },
+            Action::ClearCdrom,
+        ),
+    ];
+
+    // RAM chips row (y=322, h=40)
     let chip_w = cw.saturating_sub(24) / 4;
     for (i, mib) in RAM_OPTIONS.iter().enumerate() {
         v.push((
             Rect {
                 x: x0 + (i as u32) * (chip_w + 8),
-                y: 292,
+                y: 322,
                 w: chip_w,
                 h: 40,
             },
             Action::Ram(*mib),
         ));
     }
-    // Toggles row y=348: two half chips.
-    let half = cw.saturating_sub(8) / 2;
+
+    // Toggles row (y=396, h=42)
+    let half = cw.saturating_sub(10) / 2;
     v.push((
         Rect {
             x: x0,
-            y: 348,
+            y: 396,
             w: half,
-            h: 40,
+            h: 42,
         },
         Action::ToggleNet,
     ));
     v.push((
         Rect {
-            x: x0 + half + 8,
-            y: 348,
+            x: x0 + half + 10,
+            y: 396,
             w: half,
-            h: 40,
+            h: 42,
         },
         Action::ToggleAudio,
     ));
-    // Start button centred, 64px from bottom.
-    let sw = 300u32.min(w);
+
+    // Start button centred (w=380 so "START VIRTUAL MACHINE" fits with generous padding).
+    let sw = 380u32.min(w.saturating_sub(40));
     v.push((
         Rect {
             x: w.saturating_sub(sw) / 2,
-            y: h.saturating_sub(96),
+            y: h.saturating_sub(138).max(460),
             w: sw,
-            h: 52,
+            h: 50,
         },
         Action::Start,
     ));
@@ -213,41 +233,109 @@ fn classify_drop(path: &std::path::Path) -> Option<Action> {
 }
 
 // Colours (xRGB u32 for softbuffer).
-const BG: u32 = 0x0017181C;
-const PANEL: u32 = 0x0023252B;
-const PANEL_EDGE: u32 = 0x003A3D46;
-const ACCENT: u32 = 0x004C8DFF;
-const TEXT: u32 = 0x00E8E8E8;
-const MUTED: u32 = 0x009AA0A6;
-const CHIP_OFF: u32 = 0x002B2E36;
-const GREEN: u32 = 0x003FB950;
+const BG: u32 = 0x00111318;
+const PANEL: u32 = 0x001A1D24;
+const PANEL_EDGE: u32 = 0x002C313C;
+const INPUT_BG: u32 = 0x0013161C;
+const ACCENT: u32 = 0x00E86A2C;
+const ACCENT_HOVER: u32 = 0x00F47E44;
+const BLUE: u32 = 0x003B82F6;
+const BLUE_HOVER: u32 = 0x005393F8;
+const TEXT: u32 = 0x00F0F3F8;
+const MUTED: u32 = 0x008B949E;
+const CHIP_OFF: u32 = 0x00232730;
+const CHIP_HOVER: u32 = 0x002E3440;
+const GREEN: u32 = 0x002EA043;
+const GREEN_HOVER: u32 = 0x003FB950;
 
-fn fill_rect(px: &mut [u32], w: u32, h: u32, r: Rect, color: u32) {
+fn inside_rounded(dx: i32, dy: i32, rw: i32, rh: i32, rad: i32) -> bool {
+    if rad <= 0 {
+        return true;
+    }
+    let rad = rad.min(rw / 2).min(rh / 2);
+    let cx = if dx < rad {
+        rad - dx
+    } else if dx >= rw - rad {
+        dx - (rw - rad - 1)
+    } else {
+        0
+    };
+    let cy = if dy < rad {
+        rad - dy
+    } else if dy >= rh - rad {
+        dy - (rh - rad - 1)
+    } else {
+        0
+    };
+    cx * cx + cy * cy <= rad * rad
+}
+
+fn fill_rounded_rect(px: &mut [u32], w: u32, h: u32, r: Rect, rad: i32, color: u32) {
+    let rw = r.w as i32;
+    let rh = r.h as i32;
     for y in r.y..(r.y + r.h).min(h) {
+        let dy = (y - r.y) as i32;
         for x in r.x..(r.x + r.w).min(w) {
-            px[(y * w + x) as usize] = color;
+            let dx = (x - r.x) as i32;
+            if inside_rounded(dx, dy, rw, rh, rad) {
+                px[(y * w + x) as usize] = color;
+            }
         }
     }
 }
 
-fn border_rect(px: &mut [u32], w: u32, h: u32, r: Rect, color: u32) {
-    // 1px outline.
-    for x in r.x..(r.x + r.w).min(w) {
-        if r.y < h {
-            px[(r.y * w + x) as usize] = color;
-        }
-        let y2 = r.y + r.h - 1;
-        if y2 < h {
-            px[(y2 * w + x) as usize] = color;
+fn border_rounded_rect(px: &mut [u32], w: u32, h: u32, r: Rect, rad: i32, color: u32) {
+    let rw = r.w as i32;
+    let rh = r.h as i32;
+    for y in r.y..(r.y + r.h).min(h) {
+        let dy = (y - r.y) as i32;
+        for x in r.x..(r.x + r.w).min(w) {
+            let dx = (x - r.x) as i32;
+            if inside_rounded(dx, dy, rw, rh, rad)
+                && (!inside_rounded(dx - 1, dy, rw, rh, rad)
+                    || !inside_rounded(dx + 1, dy, rw, rh, rad)
+                    || !inside_rounded(dx, dy - 1, rw, rh, rad)
+                    || !inside_rounded(dx, dy + 1, rw, rh, rad)
+                    || dx == 0
+                    || dy == 0
+                    || dx == rw - 1
+                    || dy == rh - 1)
+            {
+                px[(y * w + x) as usize] = color;
+            }
         }
     }
-    for y in r.y..(r.y + r.h).min(h) {
-        if r.x < w {
-            px[(y * w + r.x) as usize] = color;
+}
+
+fn blit_icon_64(px: &mut [u32], w: u32, h: u32, ox: u32, oy: u32) {
+    for iy in 0..64u32 {
+        let py = oy + iy;
+        if py >= h {
+            continue;
         }
-        let x2 = r.x + r.w - 1;
-        if x2 < w {
-            px[(y * w + x2) as usize] = color;
+        for ix in 0..64u32 {
+            let px_x = ox + ix;
+            if px_x >= w {
+                continue;
+            }
+            let si = ((iy * 64 + ix) * 4) as usize;
+            let a = ICON_RGBA[si + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let di = (py * w + px_x) as usize;
+            let dst = px[di];
+            let dr = (dst >> 16) & 0xFF;
+            let dg = (dst >> 8) & 0xFF;
+            let db = dst & 0xFF;
+            let sr = ICON_RGBA[si] as u32;
+            let sg = ICON_RGBA[si + 1] as u32;
+            let sb = ICON_RGBA[si + 2] as u32;
+            let inv = 255 - a;
+            let r = (sr * a + dr * inv) / 255;
+            let g = (sg * a + dg * inv) / 255;
+            let b = (sb * a + db * inv) / 255;
+            px[di] = (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -295,149 +383,261 @@ fn basename(p: &Option<PathBuf>) -> String {
     }
 }
 
-fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState) {
+fn draw_launcher(px: &mut [u32], w: u32, h: u32, st: &LauncherState, hovered: Option<Action>) {
     for p in px.iter_mut() {
         *p = BG;
     }
-    let cw = (w.saturating_sub(48)).min(620);
-    let x0 = (w - cw) / 2;
-    // Title block.
-    let title = Rect {
-        x: x0,
-        y: 36,
-        w: cw,
-        h: 80,
-    };
-    draw_centered(px, w, h, title, "RQEM", ACCENT, 5);
+    let cw = (w.saturating_sub(80)).min(620);
+    let x0 = (w.saturating_sub(cw)) / 2;
+
+    // Header: Logo + RQEM title + subtitle.
+    let header_w = 210u32;
+    let hx = w.saturating_sub(header_w) / 2;
+    blit_icon_64(px, w, h, hx, 28);
+    draw_text(px, w, h, hx + 78, 28, "RQEM", TEXT, 4);
+    draw_text(px, w, h, hx + 80, 94, "v0.1.0", ACCENT, 1);
     let sub = Rect {
         x: x0,
-        y: 120,
+        y: 112,
         w: cw,
-        h: 24,
+        h: 20,
     };
-    draw_centered(px, w, h, sub, "Rust Quick Emulator — VM Launcher", MUTED, 2);
+    draw_centered(
+        px,
+        w,
+        h,
+        sub,
+        "Rust Quick Emulator  |  x86_64 VM Launcher",
+        MUTED,
+        1,
+    );
 
-    // Panel behind controls.
+    // Main card container.
     let panel = Rect {
-        x: x0.saturating_sub(12),
-        y: 158,
-        w: cw + 24,
-        h: 244,
+        x: x0.saturating_sub(20),
+        y: 140,
+        w: cw + 40,
+        h: 324,
     };
-    fill_rect(px, w, h, panel, PANEL);
-    border_rect(px, w, h, panel, PANEL_EDGE);
+    fill_rounded_rect(px, w, h, panel, 12, PANEL);
+    border_rounded_rect(px, w, h, panel, 12, PANEL_EDGE);
 
-    let browse_w = 110u32.min(cw);
+    let browse_w = 104u32.min(cw);
+    let clear_w = 64u32;
+    let hits = launcher_hits(w, h);
+
     // Disk row.
-    draw_text(px, w, h, x0 + 8, 150, "DISK IMAGE", MUTED, 1);
-    let disk_row = Rect {
+    draw_text(
+        px,
+        w,
+        h,
+        x0 + 2,
+        154,
+        "DISK IMAGE (.qcow2 / .raw / .img)",
+        MUTED,
+        1,
+    );
+    let disk_field_w = if st.disk.is_some() {
+        cw.saturating_sub(browse_w + clear_w + 16)
+    } else {
+        cw.saturating_sub(browse_w + 8)
+    };
+    let disk_box = Rect {
         x: x0,
-        y: 170,
-        w: cw,
+        y: 174,
+        w: disk_field_w,
         h: 40,
     };
-    fill_rect(px, w, h, disk_row, CHIP_OFF);
-    border_rect(px, w, h, disk_row, PANEL_EDGE);
-    draw_text(px, w, h, x0 + 10, 182, &basename(&st.disk), TEXT, 1);
-    let bb = Rect {
-        x: x0 + cw.saturating_sub(browse_w),
-        y: 170,
-        w: browse_w,
-        h: 40,
-    };
-    fill_rect(px, w, h, bb, ACCENT);
-    draw_centered(px, w, h, bb, "Browse...", 0xFFFFFF, 1);
+    fill_rounded_rect(px, w, h, disk_box, 8, INPUT_BG);
+    border_rounded_rect(px, w, h, disk_box, 8, PANEL_EDGE);
+    draw_text(
+        px,
+        w,
+        h,
+        x0 + 12,
+        186,
+        &basename(&st.disk),
+        if st.disk.is_some() { TEXT } else { MUTED },
+        1,
+    );
+    if st.disk.is_some() {
+        if let Some((r, _)) = hits.iter().find(|(_, a)| *a == Action::ClearDisk) {
+            let bg = if hovered == Some(Action::ClearDisk) {
+                CHIP_HOVER
+            } else {
+                CHIP_OFF
+            };
+            fill_rounded_rect(px, w, h, *r, 8, bg);
+            border_rounded_rect(px, w, h, *r, 8, PANEL_EDGE);
+            draw_centered(px, w, h, *r, "Clear", MUTED, 1);
+        }
+    }
+    if let Some((r, _)) = hits.iter().find(|(_, a)| *a == Action::BrowseDisk) {
+        let bg = if hovered == Some(Action::BrowseDisk) {
+            BLUE_HOVER
+        } else {
+            BLUE
+        };
+        fill_rounded_rect(px, w, h, *r, 8, bg);
+        draw_centered(px, w, h, *r, "Browse...", 0xFFFFFF, 1);
+    }
+
     // CD-ROM row.
-    draw_text(px, w, h, x0 + 8, 214, "CD-ROM ISO", MUTED, 1);
-    let cd_row = Rect {
+    draw_text(px, w, h, x0 + 2, 228, "CD-ROM ISO (.iso)", MUTED, 1);
+    let cd_field_w = if st.cdrom.is_some() {
+        cw.saturating_sub(browse_w + clear_w + 16)
+    } else {
+        cw.saturating_sub(browse_w + 8)
+    };
+    let cd_box = Rect {
         x: x0,
-        y: 222,
-        w: cw,
+        y: 248,
+        w: cd_field_w,
         h: 40,
     };
-    fill_rect(px, w, h, cd_row, CHIP_OFF);
-    border_rect(px, w, h, cd_row, PANEL_EDGE);
-    draw_text(px, w, h, x0 + 10, 234, &basename(&st.cdrom), TEXT, 1);
-    let bb2 = Rect {
-        x: x0 + cw.saturating_sub(browse_w),
-        y: 222,
-        w: browse_w,
-        h: 40,
-    };
-    fill_rect(px, w, h, bb2, ACCENT);
-    draw_centered(px, w, h, bb2, "Browse...", 0xFFFFFF, 1);
+    fill_rounded_rect(px, w, h, cd_box, 8, INPUT_BG);
+    border_rounded_rect(px, w, h, cd_box, 8, PANEL_EDGE);
+    draw_text(
+        px,
+        w,
+        h,
+        x0 + 12,
+        260,
+        &basename(&st.cdrom),
+        if st.cdrom.is_some() { TEXT } else { MUTED },
+        1,
+    );
+    if st.cdrom.is_some() {
+        if let Some((r, _)) = hits.iter().find(|(_, a)| *a == Action::ClearCdrom) {
+            let bg = if hovered == Some(Action::ClearCdrom) {
+                CHIP_HOVER
+            } else {
+                CHIP_OFF
+            };
+            fill_rounded_rect(px, w, h, *r, 8, bg);
+            border_rounded_rect(px, w, h, *r, 8, PANEL_EDGE);
+            draw_centered(px, w, h, *r, "Clear", MUTED, 1);
+        }
+    }
+    if let Some((r, _)) = hits.iter().find(|(_, a)| *a == Action::BrowseCdrom) {
+        let bg = if hovered == Some(Action::BrowseCdrom) {
+            BLUE_HOVER
+        } else {
+            BLUE
+        };
+        fill_rounded_rect(px, w, h, *r, 8, bg);
+        draw_centered(px, w, h, *r, "Browse...", 0xFFFFFF, 1);
+    }
+
     // RAM chips.
-    draw_text(px, w, h, x0 + 8, 276, "MEMORY", MUTED, 1);
-    for (r, a) in launcher_hits(w, h) {
+    draw_text(px, w, h, x0 + 2, 302, "MEMORY", MUTED, 1);
+    for (r, a) in &hits {
         if let Action::Ram(mib) = a {
-            let selected = st.memory_mib == mib;
-            fill_rect(px, w, h, r, if selected { ACCENT } else { CHIP_OFF });
-            border_rect(px, w, h, r, PANEL_EDGE);
+            let selected = st.memory_mib == *mib;
+            let bg = if selected {
+                if hovered == Some(*a) {
+                    BLUE_HOVER
+                } else {
+                    BLUE
+                }
+            } else if hovered == Some(*a) {
+                CHIP_HOVER
+            } else {
+                CHIP_OFF
+            };
+            fill_rounded_rect(px, w, h, *r, 8, bg);
+            border_rounded_rect(
+                px,
+                w,
+                h,
+                *r,
+                8,
+                if selected { BLUE_HOVER } else { PANEL_EDGE },
+            );
             draw_centered(
                 px,
                 w,
                 h,
-                r,
+                *r,
                 &format!("{mib} MB"),
-                if selected { 0xFFFFFF } else { MUTED },
-                2,
+                if selected { 0xFFFFFF } else { TEXT },
+                1,
             );
         }
     }
-    // Toggles.
-    for (r, a) in launcher_hits(w, h) {
+
+    // Device toggles.
+    draw_text(px, w, h, x0 + 2, 376, "DEVICES", MUTED, 1);
+    for (r, a) in &hits {
         let (label, on) = match a {
             Action::ToggleNet => ("Networking", st.net),
             Action::ToggleAudio => ("Audio (AC97)", st.audio),
             _ => continue,
         };
-        fill_rect(px, w, h, r, if on { GREEN } else { CHIP_OFF });
-        border_rect(px, w, h, r, PANEL_EDGE);
+        let bg = if on {
+            if hovered == Some(*a) {
+                GREEN_HOVER
+            } else {
+                GREEN
+            }
+        } else if hovered == Some(*a) {
+            CHIP_HOVER
+        } else {
+            CHIP_OFF
+        };
+        fill_rounded_rect(px, w, h, *r, 8, bg);
+        border_rounded_rect(px, w, h, *r, 8, if on { GREEN_HOVER } else { PANEL_EDGE });
         draw_centered(
             px,
             w,
             h,
-            r,
+            *r,
             &format!("{label}: {}", if on { "ON" } else { "OFF" }),
             if on { 0xFFFFFF } else { MUTED },
-            2,
+            1,
         );
     }
-    // Start button.
-    for (r, a) in launcher_hits(w, h) {
-        if a == Action::Start {
-            fill_rect(px, w, h, r, ACCENT);
-            draw_centered(px, w, h, r, "START VIRTUAL MACHINE", 0xFFFFFF, 2);
-        }
+
+    // Start CTA button.
+    if let Some((r, _)) = hits.iter().find(|(_, a)| *a == Action::Start) {
+        let bg = if hovered == Some(Action::Start) {
+            ACCENT_HOVER
+        } else {
+            ACCENT
+        };
+        fill_rounded_rect(px, w, h, *r, 10, bg);
+        border_rounded_rect(px, w, h, *r, 10, ACCENT_HOVER);
+        draw_centered(px, w, h, *r, "START VIRTUAL MACHINE", 0xFFFFFF, 2);
     }
+
     // Footer hint + author credit.
     let hint = Rect {
         x: x0,
-        y: h.saturating_sub(50),
+        y: h.saturating_sub(68),
         w: cw,
-        h: 16,
+        h: 18,
     };
     draw_centered(
         px,
         w,
         h,
         hint,
-        "Drag & drop .image / .iso, or click Browse. Enter = Start.",
+        "Drag & drop .qcow2 / .raw / .iso anywhere, or click Browse. Enter = Start.",
         MUTED,
         1,
     );
     let credit = Rect {
         x: x0,
-        y: h.saturating_sub(30),
+        y: h.saturating_sub(42),
         w: cw,
-        h: 16,
+        h: 18,
     };
     draw_centered(
         px,
         w,
         h,
         credit,
-        "Developed by Jojin John - (c) 2026 - GPL-2.0-or-later",
+        "Developed by Jojin John  |  (c) 2026  |  GPL-2.0-or-later",
         MUTED,
         1,
     );
@@ -477,6 +677,7 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) {
     };
 
     let mut last_pos: Option<(f64, f64)> = None;
+    let mut hovered: Option<Action> = None;
     let mut buttons: u8 = 0;
     let mut last_frame = Instant::now();
     let mut presented_size = (0u32, 0u32);
@@ -547,12 +748,37 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) {
                 event: WindowEvent::CursorMoved { position, .. },
                 ..
             } => {
-                if matches!(ui_state, UiState::Running) {
-                    if let Some((lx, ly)) = last_pos {
-                        let dx = (position.x - lx).round() as i32;
-                        let dy = (position.y - ly).round() as i32;
-                        if dx != 0 || dy != 0 {
-                            inject_mouse_move(&res.ps2, dx, dy);
+                match &ui_state {
+                    UiState::Launcher { state, .. } => {
+                        let size = window.inner_size();
+                        let hit = launcher_hits(size.width, size.height)
+                            .into_iter()
+                            .find(|(r, a)| {
+                                r.contains(position.x as u32, position.y as u32)
+                                    && match a {
+                                        Action::ClearDisk => state.disk.is_some(),
+                                        Action::ClearCdrom => state.cdrom.is_some(),
+                                        _ => true,
+                                    }
+                            })
+                            .map(|(_, a)| a);
+                        if hit != hovered {
+                            hovered = hit;
+                            window.set_cursor_icon(if hovered.is_some() {
+                                winit::window::CursorIcon::Pointer
+                            } else {
+                                winit::window::CursorIcon::Default
+                            });
+                            window.request_redraw();
+                        }
+                    }
+                    UiState::Running => {
+                        if let Some((lx, ly)) = last_pos {
+                            let dx = (position.x - lx).round() as i32;
+                            let dy = (position.y - ly).round() as i32;
+                            if dx != 0 || dy != 0 {
+                                inject_mouse_move(&res.ps2, dx, dy);
+                            }
                         }
                     }
                 }
@@ -627,7 +853,7 @@ pub fn run_gui(res: GuiResources, mode: GuiMode) {
                             Ok(b) => b,
                             Err(_) => return,
                         };
-                        draw_launcher(&mut buffer, dw, dh, state);
+                        draw_launcher(&mut buffer, dw, dh, state, hovered);
                         let _ = buffer.present();
                     }
                     UiState::Running => {
@@ -704,6 +930,11 @@ fn handle_launcher_click(ui_state: &mut UiState, w: u32, h: u32, cx: u32, cy: u3
                 }
             }
         }
+        Action::ClearDisk => {
+            if let UiState::Launcher { state, .. } = ui_state {
+                state.disk = None;
+            }
+        }
         Action::BrowseCdrom => {
             if let UiState::Launcher { state, .. } = ui_state {
                 if let Some(p) = rfd::FileDialog::new()
@@ -714,6 +945,11 @@ fn handle_launcher_click(ui_state: &mut UiState, w: u32, h: u32, cx: u32, cy: u3
                 {
                     state.cdrom = Some(p);
                 }
+            }
+        }
+        Action::ClearCdrom => {
+            if let UiState::Launcher { state, .. } = ui_state {
+                state.cdrom = None;
             }
         }
         Action::Ram(mib) => {
@@ -774,7 +1010,7 @@ mod tests {
         };
         let (w, h) = (880u32, 640u32);
         let mut px = vec![0u32; (w * h) as usize];
-        draw_launcher(&mut px, w, h, &st);
+        draw_launcher(&mut px, w, h, &st, None);
         let bright = px
             .iter()
             .filter(|&&p| p != BG && p != PANEL && p != CHIP_OFF)
