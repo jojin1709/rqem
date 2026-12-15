@@ -135,6 +135,30 @@ impl VgaState {
         }
     }
 
+    /// Reset VGA/VBE registers and video RAM to power-on state without
+    /// reallocating backing buffers (used between VM restarts).
+    pub fn reset(&mut self) {
+        self.vbe_fb.fill(0);
+        self.text_ram.fill(0);
+        self.dispi = [0; 16];
+        self.dispi_index = 0;
+        self.seq = [0; 8];
+        self.seq_idx = 0;
+        self.gc = [0; 9];
+        self.gc_idx = 0;
+        self.crtc = [0; 25];
+        self.crtc_idx = 0;
+        self.attr = [0; 21];
+        self.attr_latch = 0;
+        self.attr_second_write = false;
+        self.misc = 0x63;
+        self.dac_index = 0;
+        self.dac_state = 0;
+        self.palette_dac = [[0; 3]; 256];
+        self.dirty = true;
+        self.started_at = Instant::now();
+    }
+
     pub fn vbe_enabled(&self) -> bool {
         self.dispi[DISPI_ENABLE] & 0x1 != 0
     }
@@ -593,5 +617,23 @@ mod tests {
         let mut fb = Framebuffer::new(640, 400);
         state.lock().unwrap().render(&mut fb);
         assert_eq!(fb.pixel(0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn vga_reset_clears_vram_and_dispi_registers() {
+        let mut st = VgaState::new();
+        st.dispi[DISPI_XRES] = 800;
+        st.dispi[DISPI_YRES] = 600;
+        st.dispi[DISPI_ENABLE] = 1;
+        st.vbe_fb[0] = 0xAA;
+        st.text_ram[0] = b'Z';
+        st.misc = 0x11;
+        st.reset();
+        assert!(!st.vbe_enabled());
+        assert_eq!(st.dispi[DISPI_XRES], 0);
+        assert_eq!(st.vbe_fb[0], 0);
+        assert_eq!(st.text_ram[0], 0);
+        assert_eq!(st.misc, 0x63);
+        assert!(st.dirty);
     }
 }

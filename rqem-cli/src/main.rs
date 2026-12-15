@@ -189,6 +189,8 @@ fn build_machine(
     if ram_bytes < 1024 * 1024 {
         return Err("--memory-mib must be at least 1".into());
     }
+    gui.vga.lock().unwrap().reset();
+    gui.ps2.lock().unwrap().reset();
     let mut machine = Machine::new(ram_bytes);
     let extended_kb = ((ram_bytes - 1024 * 1024) / 1024) as u32;
 
@@ -276,11 +278,26 @@ fn build_machine(
             .map_err(|e| format!("adding VGA: {e}"))?;
         eprintln!("[rqem] vga-pci at 00:{dev:02x}.0 FB BAR0={fb_bar:#x} REGS BAR2={reg_bar:#x}");
     }
-    let mut slirp_join = None;
+    struct SlirpCleanupGuard {
+        join: Option<std::thread::JoinHandle<()>>,
+        stop: Arc<AtomicBool>,
+    }
+    impl Drop for SlirpCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(j) = self.join.take() {
+                self.stop.store(true, Ordering::Release);
+                let _ = j.join();
+            }
+        }
+    }
+    let mut slirp_guard = SlirpCleanupGuard {
+        join: None,
+        stop: Arc::clone(stop),
+    };
     if cfg.net == "user" {
         let (slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
         let (handle, join) = slirp.spawn_stoppable(Arc::clone(stop));
-        slirp_join = Some(join);
+        slirp_guard.join = Some(join);
         let (dev, bar) = pci_bus
             .lock()
             .unwrap()
@@ -414,7 +431,7 @@ fn build_machine(
         machine,
         serial_input,
         entry,
-        slirp_join,
+        slirp_join: slirp_guard.join.take(),
     })
 }
 
@@ -550,15 +567,30 @@ async fn main() -> ExitCode {
                         slirp_join: s_join,
                     } = bm;
                     *slirp_bg.lock().unwrap() = s_join;
+                    if stop_bg.load(Ordering::Acquire) {
+                        stop_bg.store(true, Ordering::Release);
+                        if let Some(j) = slirp_bg.lock().unwrap().take() {
+                            let _ = j.join();
+                        }
+                        return Ok(());
+                    }
                     let mut backend = pick_backend(&cfg2.accel)?;
                     eprintln!("[rqem] backend: {}", backend.name());
-                    cancel_bg.store(backend.cancel_handle(), Ordering::Relaxed);
+                    cancel_bg.store(backend.cancel_handle(), Ordering::Release);
                     let opts = RunOptions {
                         entry,
                         stop: Arc::clone(&stop_bg),
                         ..Default::default()
                     };
+                    let cancel_clear = Arc::clone(&cancel_bg);
                     let join = handle.spawn_blocking(move || {
+                        struct ClearOnDrop(Arc<AtomicU64>);
+                        impl Drop for ClearOnDrop {
+                            fn drop(&mut self) {
+                                self.0.store(0, Ordering::Release);
+                            }
+                        }
+                        let _clear = ClearOnDrop(cancel_clear);
                         let mut machine = machine;
                         backend.run(&mut machine, &opts)
                     });
@@ -638,19 +670,30 @@ async fn main() -> ExitCode {
         verbose: cfg.verbose,
         entry,
     };
-    let cancel_handle = backend.cancel_handle();
+    let cancel_handle = Arc::new(AtomicU64::new(backend.cancel_handle()));
 
     if !cfg.nographic {
         // GUI mode: vCPU on a blocking thread, eframe event loop on main thread.
+        let cancel_clear = Arc::clone(&cancel_handle);
         let run_join = tokio::task::spawn_blocking(move || {
+            struct ClearOnDrop(Arc<AtomicU64>);
+            impl Drop for ClearOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(0, Ordering::Release);
+                }
+            }
+            let _clear = ClearOnDrop(cancel_clear);
             let mut machine = machine;
             backend.run(&mut machine, &opts)
         });
         eprintln!("[rqem] GUI mode (close the window to quit, --nographic for headless)");
         rqem_ui::run_gui(gui, rqem_ui::GuiMode::Direct);
-        stop.store(true, Ordering::Relaxed);
-        #[cfg(target_os = "windows")]
-        rqem_accel::whpx::cancel_partition(cancel_handle);
+        stop.store(true, Ordering::Release);
+        let ch = cancel_handle.load(Ordering::Acquire);
+        if ch != 0 {
+            #[cfg(target_os = "windows")]
+            rqem_accel::whpx::cancel_partition(ch);
+        }
         let _ = run_join.await;
         if let Some(j) = slirp_join {
             let _ = j.join();
@@ -679,17 +722,29 @@ async fn main() -> ExitCode {
     // Ctrl-C -> cooperative stop (+ WHPX cancel so a long VM run unwraps).
     let ctrlc_task = {
         let stop = Arc::clone(&stop);
+        let cancel_ctrlc = Arc::clone(&cancel_handle);
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
-                stop.store(true, Ordering::Relaxed);
-                #[cfg(target_os = "windows")]
-                rqem_accel::whpx::cancel_partition(cancel_handle);
+                stop.store(true, Ordering::Release);
+                let ch = cancel_ctrlc.load(Ordering::Acquire);
+                if ch != 0 {
+                    #[cfg(target_os = "windows")]
+                    rqem_accel::whpx::cancel_partition(ch);
+                }
                 eprintln!("\n[rqem] Ctrl-C: stopping guest...");
             }
         })
     };
 
+    let cancel_clear = Arc::clone(&cancel_handle);
     let run_result = tokio::task::spawn_blocking(move || {
+        struct ClearOnDrop(Arc<AtomicU64>);
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Release);
+            }
+        }
+        let _clear = ClearOnDrop(cancel_clear);
         let mut machine = machine;
         backend.run(&mut machine, &opts)
     })
@@ -794,5 +849,30 @@ mod tests {
         assert!(!should_show_launcher(&v(&["run", "--nographic"])));
         assert!(!should_show_launcher(&v(&["bogus"])));
         assert!(!should_show_launcher(&v(&["--help"])));
+    }
+
+    #[test]
+    fn failed_build_machine_stops_and_joins_slirp_without_leaking() {
+        let cfg = RunConfig {
+            memory_mib: 16,
+            net: "user".into(),
+            audio: false,
+            kernel: Some(PathBuf::from("nonexistent_kernel_for_test.bin")),
+            ..Default::default()
+        };
+        let gui = rqem_ui::GuiResources {
+            framebuffer: Arc::new(std::sync::RwLock::new(rqem_devices::Framebuffer::new(
+                640, 400,
+            ))),
+            vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
+            ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let res = build_machine(&cfg, &gui, &stop);
+        assert!(res.is_err());
+        assert!(
+            stop.load(Ordering::Acquire),
+            "SLIRP stop flag must be set when build_machine fails midway"
+        );
     }
 }

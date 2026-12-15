@@ -15,6 +15,7 @@ pub struct IrqRouter {
     mask: u16,
     master_offset: u8,
     slave_offset: u8,
+    last_acked: u8,
 }
 
 impl Default for IrqRouter {
@@ -25,6 +26,7 @@ impl Default for IrqRouter {
             mask: 0xFFFF,
             master_offset: 0x08,
             slave_offset: 0x70,
+            last_acked: 15,
         }
     }
 }
@@ -110,7 +112,13 @@ impl IrqRouter {
         if deliverable == 0 {
             return None;
         }
-        let irq = deliverable.trailing_zeros() as u8;
+        // Rotate past `last_acked` so a high-rate timer (IRQ0) cannot starve
+        // UART (IRQ4) or PCI devices under host sleep jitter.
+        let start = (self.last_acked + 1) % 16;
+        let irq = (0..16u8)
+            .map(|offset| (start + offset) % 16)
+            .find(|&line| deliverable & (1u16 << line) != 0)?;
+        self.last_acked = irq;
         self.pending &= !(1u16 << irq);
         self.in_service |= 1u16 << irq;
         Some((irq, self.vector_of(irq)))

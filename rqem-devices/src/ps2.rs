@@ -89,6 +89,13 @@ impl Default for Ps2State {
 }
 
 impl Ps2State {
+    /// Reset controller and device queues to power-on defaults (used between VM restarts).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Ps2State {
     fn config_byte(&self) -> u8 {
         let mut c = 0x04u8; // system flag
         if self.irq1_enable {
@@ -683,5 +690,24 @@ mod tests {
         dev.pio_write(0x64, 1, 0xD0, &mut ctx);
         let v = dev.pio_read(0x60, 1, &mut ctx);
         assert_ne!(v & 0x02, 0, "A20 gate bit preserved: {v:#x}");
+    }
+
+    #[test]
+    fn ps2_reset_clears_pending_output_and_mouse_state() {
+        let (mut dev, mut irq, mut mem) = setup();
+        let mut ctx = BusCtx {
+            irq: &mut irq,
+            mem: &mut mem,
+        };
+        let handle = dev.state_handle();
+        inject_key_set2(&handle, &[0x1C, 0xF0, 0x1C]);
+        inject_mouse_move(&handle, 10, -5);
+        assert!(!handle.lock().unwrap().output.is_empty());
+
+        handle.lock().unwrap().reset();
+        assert!(handle.lock().unwrap().output.is_empty());
+        assert!(!handle.lock().unwrap().mouse_reporting);
+        assert!(!handle.lock().unwrap().a20_gate);
+        assert_eq!(dev.pio_read(0x64, 1, &mut ctx) & 0x01, 0);
     }
 }

@@ -710,7 +710,32 @@ impl HypervisorBackend for WhpxBackend {
     }
 
     fn run(&mut self, machine: &mut Machine, opts: &RunOptions) -> Result<RunStats, String> {
+        struct GpaMapGuard {
+            partition: WHV_PARTITION_HANDLE,
+            ram_size: u64,
+            bios_alias: Option<(u64, u64)>,
+        }
+        impl Drop for GpaMapGuard {
+            fn drop(&mut self) {
+                let _ = unsafe { WHvUnmapGpaRange(self.partition, 0, self.ram_size) };
+                if let Some((gpa, len)) = self.bios_alias {
+                    let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
+                }
+            }
+        }
+
         self.map_guest_memory(machine)?;
+        let _gpa_guard = GpaMapGuard {
+            partition: self.partition,
+            ram_size: machine.ram_size(),
+            bios_alias: machine.bios_alias.and_then(|(gpa, _, len)| {
+                if len % 0x1000 == 0 {
+                    Some((gpa, len))
+                } else {
+                    None
+                }
+            }),
+        };
         match opts.entry {
             rqem_core::linux_boot::EntryPoint::BiosReset => {
                 self.seed_reset_registers(opts.verbose)?;
