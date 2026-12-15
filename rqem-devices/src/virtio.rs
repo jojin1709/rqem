@@ -479,6 +479,11 @@ impl VirtioBlkPci {
                         self.driver_features = 0;
                         self.queue = None;
                         self.queue_size_cfg = 0;
+                        self.queue_desc = 0;
+                        self.queue_avail = 0;
+                        self.queue_used = 0;
+                        self.msix_config = 0xFFFF;
+                        self.queue_msix_vector = 0xFFFF;
                         self.isr_pending = 0;
                     }
                 }
@@ -500,7 +505,12 @@ impl VirtioBlkPci {
             0x1C => {
                 if mask32 & 0xFFFF != 0 {
                     let enable = (v32 & 0x1) != 0;
-                    if enable && self.queue_select == 0 {
+                    if enable
+                        && self.queue_select == 0
+                        && self.queue_desc != 0
+                        && self.queue_avail != 0
+                        && self.queue_used != 0
+                    {
                         let sz = if self.queue_size_cfg != 0 {
                             self.queue_size_cfg
                         } else {
@@ -765,6 +775,11 @@ impl VirtioNetPci {
                         self.driver_features = 0;
                         self.queues = [None, None];
                         self.q_size_cfg = [0; 2];
+                        self.q_desc = [0; 2];
+                        self.q_avail = [0; 2];
+                        self.q_used = [0; 2];
+                        self.msix_config = 0xFFFF;
+                        self.q_msix_vector = [0xFFFF; 2];
                         self.isr_pending = 0;
                     }
                 }
@@ -787,7 +802,11 @@ impl VirtioNetPci {
             0x1C => {
                 let q = self.queue_select as usize;
                 if mask32 & 0xFFFF != 0 && q < 2 {
-                    if (v32 & 0x1) != 0 {
+                    if (v32 & 0x1) != 0
+                        && self.q_desc[q] != 0
+                        && self.q_avail[q] != 0
+                        && self.q_used[q] != 0
+                    {
                         let sz = if self.q_size_cfg[q] != 0 {
                             self.q_size_cfg[q]
                         } else {
@@ -1188,12 +1207,30 @@ mod tests {
         blk.mmio_write(0x1C, 2, 1, &mut ctx);
         assert_eq!(blk.mmio_read(0x1C, 2, &mut ctx), 1, "blk queue_enable");
         assert_eq!(blk.mmio_read(0x1E, 2, &mut ctx), 0, "blk queue_notify_off");
-        // Reset via device_status = 0
+        // Reset via device_status = 0 clears queue addresses and MSI-X vectors.
         blk.mmio_write(0x14, 1, 0, &mut ctx);
         assert_eq!(
             blk.mmio_read(0x1C, 2, &mut ctx),
             0,
             "blk reset disables queue"
+        );
+        assert_eq!(blk.mmio_read(0x20, 8, &mut ctx), 0, "blk reset clears desc");
+        assert_eq!(
+            blk.mmio_read(0x10, 2, &mut ctx),
+            0xFFFF,
+            "blk reset msix_config"
+        );
+        assert_eq!(
+            blk.mmio_read(0x1A, 2, &mut ctx),
+            0xFFFF,
+            "blk reset queue_msix"
+        );
+        // Enabling a queue with zero ring addresses must be ignored.
+        blk.mmio_write(0x1C, 2, 1, &mut ctx);
+        assert_eq!(
+            blk.mmio_read(0x1C, 2, &mut ctx),
+            0,
+            "zero-addr queue stays disabled"
         );
 
         // Check net common_cfg offsets 0x10..=0x30 across both queues
@@ -1218,6 +1255,18 @@ mod tests {
         net.mmio_write(0x1C, 2, 1, &mut ctx);
         assert_eq!(net.mmio_read(0x1C, 2, &mut ctx), 1, "net queue_enable");
         assert_eq!(net.mmio_read(0x1E, 2, &mut ctx), 1, "net queue_notify_off");
+        net.mmio_write(0x14, 1, 0, &mut ctx);
+        assert_eq!(
+            net.mmio_read(0x1C, 2, &mut ctx),
+            0,
+            "net reset disables queue"
+        );
+        assert_eq!(net.mmio_read(0x20, 8, &mut ctx), 0, "net reset clears desc");
+        assert_eq!(
+            net.mmio_read(0x1A, 2, &mut ctx),
+            0xFFFF,
+            "net reset queue_msix"
+        );
 
         let _ = std::fs::remove_file(path);
     }

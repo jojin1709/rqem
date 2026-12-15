@@ -91,10 +91,10 @@ impl PciFunction {
         let mut space = [0u8; 256];
         space[0x00..0x02].copy_from_slice(&vendor.to_le_bytes());
         space[0x02..0x04].copy_from_slice(&device.to_le_bytes());
-        space[0x04] = revision;
-        space[0x08] = (class >> 16) as u8;
-        space[0x09] = (class >> 8) as u8;
-        space[0x0A] = class as u8;
+        space[0x08] = revision;
+        space[0x09] = (class & 0xFF) as u8;
+        space[0x0A] = ((class >> 8) & 0xFF) as u8;
+        space[0x0B] = ((class >> 16) & 0xFF) as u8;
         space[0x0E] = 0x00;
         Self {
             bus,
@@ -189,6 +189,9 @@ impl PciBus {
         let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
         let bar_addr = self.alloc_aperture(bar_size, bar_size);
         let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1042, 0x0001_0000, 0x01);
+        func.space[0x06] = 0x10; // PCI_STATUS_CAP_LIST
+        func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        func.space[0x2E..0x30].copy_from_slice(&0x0002u16.to_le_bytes());
         func.space[0x3C] = 10; // interrupt line (INTx -> IRQ10)
         func.space[0x3D] = 1; // interrupt pin INTA
         func.space[0x34] = 0x40; // capability pointer
@@ -215,6 +218,9 @@ impl PciBus {
         let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
         let bar_addr = self.alloc_aperture(bar_size, bar_size);
         let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1041, 0x0002_0000, 0x01);
+        func.space[0x06] = 0x10; // PCI_STATUS_CAP_LIST
+        func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        func.space[0x2E..0x30].copy_from_slice(&0x0001u16.to_le_bytes());
         func.space[0x3C] = 11; // interrupt line (INTx -> IRQ11)
         func.space[0x3D] = 1;
         func.space[0x34] = 0x40;
@@ -897,5 +903,26 @@ mod tests {
         img.read_at(65536, &mut b5).unwrap();
         assert_eq!(&b5, b"COW42");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pci_class_revision_and_virtio_cap_list_status() {
+        let mut bus = PciBus::new();
+        // Host bridge 00:00.0: class 0x06_00_00, revision 0x02, Command 0x0000.
+        assert_eq!(bus.config_read(0, 0, 0, 0x04, 2), 0x0000);
+        assert_eq!(bus.config_read(0, 0, 0, 0x08, 1), 0x02);
+        assert_eq!(bus.config_read(0, 0, 0, 0x09, 1), 0x00);
+        assert_eq!(bus.config_read(0, 0, 0, 0x0A, 1), 0x00);
+        assert_eq!(bus.config_read(0, 0, 0, 0x0B, 1), 0x06);
+
+        let (_slirp, handle) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        let (dev, _) = bus
+            .add_virtio_net(handle, rqem_net::DEFAULT_GUEST_MAC)
+            .unwrap();
+        // Status bit 4 (PCI_STATUS_CAP_LIST) must be set so Linux walks 0x34.
+        assert_ne!(bus.config_read(0, dev, 0, 0x06, 2) & 0x10, 0);
+        assert_eq!(bus.config_read(0, dev, 0, 0x34, 1), 0x40);
+        assert_eq!(bus.config_read(0, dev, 0, 0x0B, 1), 0x02); // Network controller
+        assert_eq!(bus.config_read(0, dev, 0, 0x40, 1), 0x09); // PCI_CAP_ID_VNDR
     }
 }
