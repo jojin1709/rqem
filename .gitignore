@@ -18,3 +18,9 @@
 !firmware/vgabios-stdvga.bin
 !firmware/edk2-x86_64-code.fd
 dist/
+
+# Local AI skills (never commit or push)
+.hallmark/
+.agents/
+.claude/
+.cursor/
