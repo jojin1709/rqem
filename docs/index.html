@@ -10,6 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
+  <script>try{const m=localStorage.getItem('rqem-mode');if(m==='dark'||m==='light')document.documentElement.dataset.mode=m;}catch(_){}</script>
 </head>
 <body>
   <header class="masthead">
@@ -24,6 +25,7 @@
         <a href="#architecture">Architecture</a>
         <a href="#install">Download</a>
         <a href="https://github.com/jojin1709/rqem">GitHub</a>
+        <button class="key key--sm" type="button" id="mode-toggle" aria-label="Toggle color mode">Dark mode</button>
       </nav>
     </div>
   </header>
@@ -101,7 +103,7 @@ RQEM_BOOT_OK</code></pre>
       </div>
     </section>
 
-    <section class="section" id="compare">
+    <section class="section reveal" id="compare">
       <div class="wrap">
         <div class="section__head">
           <h2>Why RQEM over VirtualBox, VMware, and QEMU</h2>
@@ -158,7 +160,7 @@ RQEM_BOOT_OK</code></pre>
       </div>
     </section>
 
-    <section class="section" id="platforms">
+    <section class="section reveal" id="platforms">
       <div class="wrap">
         <div class="section__head">
           <h2>Platforms and requirements</h2>
@@ -187,7 +189,7 @@ RQEM_BOOT_OK</code></pre>
       </div>
     </section>
 
-    <section class="section" id="architecture">
+    <section class="section reveal" id="architecture">
       <div class="wrap">
         <div class="section__head">
           <h2>Inside the workspace</h2>
@@ -304,7 +306,7 @@ RQEM_BOOT_OK</code></pre>
       </div>
     </section>
 
-    <section class="section" id="install">
+    <section class="section reveal" id="install">
       <div class="wrap close-grid">
         <div class="close-copy">
           <h2>Run RQEM on Windows</h2>
@@ -335,7 +337,7 @@ test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span></
           <img src="./assets/logo.png" alt="RQEM logo" width="28" height="28" />
           <span>RQEM</span>
         </a>
-        <p class="footer__note">Developed by Jojin John. Released under GPL-2.0-or-later.</p>
+        <p class="footer__note">Developed by <a href="https://www.linkedin.com/in/jojin-john/">Jojin John</a>. Released under GPL-2.0-or-later.</p>
       </div>
       <div>
         <h3>Project</h3>
@@ -343,6 +345,7 @@ test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span></
           <li><a href="https://github.com/jojin1709/rqem">Source repository</a></li>
           <li><a href="https://github.com/jojin1709/rqem/releases/latest">Releases</a></li>
           <li><a href="https://github.com/jojin1709/rqem/blob/main/CHANGELOG.md">Changelog</a></li>
+          <li><a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></li>
         </ul>
       </div>
       <div>
@@ -391,6 +394,40 @@ test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span></
         });
       });
     });
+
+    // Dual-mode toggle (persisted in localStorage, respects OS prefers-color-scheme)
+    (() => {
+      const btn = document.getElementById('mode-toggle');
+      if (!btn) return;
+      const osDark = () => window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const currentMode = () => document.documentElement.dataset.mode || (osDark() ? 'dark' : 'light');
+      const syncLabel = () => {
+        btn.textContent = currentMode() === 'dark' ? 'Light mode' : 'Dark mode';
+      };
+      syncLabel();
+      btn.addEventListener('click', () => {
+        const next = currentMode() === 'dark' ? 'light' : 'dark';
+        document.documentElement.dataset.mode = next;
+        try { localStorage.setItem('rqem-mode', next); } catch (_) {}
+        syncLabel();
+      });
+    })();
+
+    // Progressive scroll reveal
+    (() => {
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      document.documentElement.classList.add('js');
+      const items = document.querySelectorAll('.reveal');
+      const io = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            io.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.08 });
+      items.forEach((el) => io.observe(el));
+    })();
   </script>
 </body>
 </html>
