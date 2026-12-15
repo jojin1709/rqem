@@ -294,10 +294,15 @@ pub fn load_linux(
         None => None,
     };
 
-    // Zero page: setup copy (zero-padded page at its head is fully ours to
-    // patch; setup code beyond 0x1000 is loaded verbatim).
-    let mut zp = vec![0u8; header.setup_size.max(0x1000)];
-    zp[..header.setup_size].copy_from_slice(&kernel[..header.setup_size]);
+    // Zero page: 4 KiB zeroed boot_params with ONLY `setup_header`
+    // (0x1F1..0x202+jump_len) copied from the bzImage. Copying the real-mode
+    // setup code below 0x1F1 would leave machine code in `ext_ramdisk_size`
+    // (0x0C4) and `ext_cmd_line_ptr` (0x0C8).
+    let mut zp = vec![0u8; 0x1000];
+    let hdr_end = (0x202usize + kernel[0x201] as usize)
+        .clamp(0x250, 0x290)
+        .min(kernel.len());
+    zp[0x1F1..hdr_end].copy_from_slice(&kernel[0x1F1..hdr_end]);
     zp[0x1EF] = 0; // sentinel: bootloader-provided fields are valid
     zp[0x210] = 0xB0; // loader type: QEMU (high nybble B)
     zp[0x211] |= 0x80; // CAN_USE_HEAP
@@ -465,5 +470,22 @@ mod tests {
         // Entry registers.
         assert_eq!(loaded.entry.rip, CODE32_START);
         assert_eq!(loaded.entry.boot_params, BOOT_PARAMS_ADDR);
+    }
+
+    #[test]
+    fn load_linux_zeros_non_setup_header_boot_params() {
+        let mut img = synthetic_bzimage(b"PAYLOAD!");
+        // Simulate real-mode boot sector / setup code before 0x1F1.
+        img[0x0C0..0x0D0].fill(0xAA);
+        let mut m = Machine::new(64 * 1024 * 1024);
+        load_linux(&mut m, &img, None, "console=ttyS0").unwrap();
+        let mut ext_ramdisk_size = [0u8; 4];
+        m.read_ram(BOOT_PARAMS_ADDR + 0x0C4, &mut ext_ramdisk_size)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(ext_ramdisk_size), 0);
+        let mut ext_cmd_line_ptr = [0u8; 4];
+        m.read_ram(BOOT_PARAMS_ADDR + 0x0C8, &mut ext_cmd_line_ptr)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(ext_cmd_line_ptr), 0);
     }
 }

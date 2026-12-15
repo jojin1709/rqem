@@ -135,6 +135,7 @@ impl PioDevice for Serial16550 {
                     let _ = self.output.flush();
                     if self.ier & 0x02 != 0 {
                         self.thr_empty_pending = true;
+                        ctx.irq.raise(4);
                     }
                 }
             }
@@ -151,6 +152,7 @@ impl PioDevice for Serial16550 {
                     }
                     if v & 0x02 != 0 {
                         self.thr_empty_pending = true;
+                        ctx.irq.raise(4);
                     }
                 }
             }
@@ -173,7 +175,9 @@ impl PioDevice for Serial16550 {
         // Host stdin arrives asynchronously; surface RX-ready as IRQ4 here
         // (the backend loop ticks devices between exits / on watchdog
         // cancels, so latency is bounded by the 10 ms watchdog cadence).
-        if self.ier & 0x01 != 0 && !self.input.lock().unwrap().is_empty() {
+        if (self.ier & 0x01 != 0 && !self.input.lock().unwrap().is_empty())
+            || (self.ier & 0x02 != 0 && self.thr_empty_pending)
+        {
             ctx.irq.raise(4);
         }
     }
@@ -250,5 +254,28 @@ mod tests {
         uart.pio_write(0x3F8, 1, b'Q' as u64, &mut ctx);
         assert_eq!(uart.pio_read(0x3F8, 1, &mut ctx), b'k' as u64); // queued first
         assert_eq!(uart.pio_read(0x3F8, 1, &mut ctx), b'Q' as u64);
+    }
+
+    #[test]
+    fn thri_raises_irq4_and_iir_read_clears_it() {
+        let sink = Sink::default();
+        let mut uart = Serial16550::new(Box::new(sink));
+        let mut irq = IrqRouter::default();
+        let mut mem = rqem_core::GuestMemory::new(4096);
+        let mut ctx = BusCtx {
+            irq: &mut irq,
+            mem: &mut mem,
+        };
+        ctx.irq.set_mask(4, false);
+
+        // Enabling THRI (IER bit1) must raise IRQ4 so 8250 IRQ probing succeeds.
+        uart.pio_write(0x3F9, 1, 0x02, &mut ctx);
+        assert_eq!(ctx.irq.acknowledge(), Some((4, 0x0C)));
+        ctx.irq.eoi(4);
+
+        // Reading IIR reports THRI (0x02) and clears thr_empty_pending.
+        assert_eq!(uart.pio_read(0x3FA, 1, &mut ctx) & 0x0F, 0x02);
+        uart.tick(&mut ctx);
+        assert_eq!(ctx.irq.acknowledge(), None);
     }
 }

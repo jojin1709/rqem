@@ -702,7 +702,7 @@ async fn main() -> ExitCode {
         let _ = j.join();
     }
 
-    match run_result {
+    let code = match run_result {
         Ok(Ok(stats)) => {
             eprintln!(
                 "[rqem] stopped: {} (exits={}, io={}, mmio={}, cpuid={}, msr={}, instructions={})",
@@ -714,17 +714,18 @@ async fn main() -> ExitCode {
                 stats.msr_exits,
                 stats.instructions
             );
-            ExitCode::SUCCESS
+            0
         }
         Ok(Err(e)) => {
             eprintln!("error: guest run failed: {e}");
-            ExitCode::FAILURE
+            1
         }
         Err(e) => {
             eprintln!("error: backend task panicked/failed to join: {e}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    std::process::exit(code);
 }
 
 #[cfg(test)]

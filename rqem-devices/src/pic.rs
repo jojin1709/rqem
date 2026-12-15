@@ -120,10 +120,11 @@ impl PioDevice for Pic8259Pair {
                     // OCW3: select IRR/ISR for command-port reads.
                     self.read_isr = v & 0x02 != 0;
                 } else {
-                    // OCW2: EOI commands.
+                    // OCW2: EOI commands (0b001 = non-specific, 0b011 = specific,
+                    // 0b101 / 0b111 = rotate + EOI).
                     match (v >> 5) & 0b111 {
-                        0b001 => irq.eoi_generic(),
-                        0b010 => {
+                        0b001 | 0b101 => irq.eoi_generic(),
+                        0b011 | 0b111 => {
                             // Specific EOI: low 3 bits = IRQ within chip.
                             let line = v & 0x07;
                             irq.eoi(if is_master { line } else { 8 + line });
@@ -188,5 +189,32 @@ mod tests {
         // Generic EOI.
         pic.pio_write(0x20, 1, 0x20, &mut ctx);
         assert_eq!(ctx.irq.isr_byte(0), 0);
+    }
+
+    #[test]
+    fn specific_eoi_clears_isr() {
+        let mut pic = Pic8259Pair::default();
+        let mut irq = IrqRouter::default();
+        let mut mem = rqem_core::GuestMemory::new(4096);
+        let mut ctx = BusCtx {
+            irq: &mut irq,
+            mem: &mut mem,
+        };
+        ctx.irq.set_mask(0, false);
+        ctx.irq.set_mask(10, false);
+
+        ctx.irq.raise(0);
+        assert_eq!(ctx.irq.acknowledge(), Some((0, 0x08)));
+        assert_eq!(ctx.irq.isr_byte(0), 0x01);
+        // Specific EOI (OCW2 0b011) for master IRQ0: 0x60 | 0.
+        pic.pio_write(0x20, 1, 0x60, &mut ctx);
+        assert_eq!(ctx.irq.isr_byte(0), 0);
+
+        ctx.irq.raise(10);
+        assert_eq!(ctx.irq.acknowledge(), Some((10, 0x72)));
+        assert_eq!(ctx.irq.isr_byte(8), 0x04);
+        // Rotate + Specific EOI (OCW2 0b111) for slave IRQ2 (line 10): 0xE0 | 2.
+        pic.pio_write(0xA0, 1, 0xE2, &mut ctx);
+        assert_eq!(ctx.irq.isr_byte(8), 0);
     }
 }
