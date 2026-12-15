@@ -15,7 +15,7 @@
   <header class="masthead">
     <div class="wrap masthead__inner">
       <a class="brand" href="#top">
-        <img src="./assets/logo.png" alt="RQEM logo" width="28" height="28" />
+        <img src="./assets/logo.png" alt="RQEM logo" width="32" height="32" />
         <span>RQEM</span>
       </a>
       <nav class="nav" aria-label="Primary">
@@ -30,17 +30,60 @@
 
   <main id="top">
     <section class="hero">
-      <canvas class="hero__canvas" id="ascii-field" aria-hidden="true"></canvas>
       <div class="wrap hero__inner">
-        <h1 class="hero__head">Pure-Rust x86_64 virtualization on Windows.</h1>
-        <p class="hero__lead">Boot real Linux kernels under WHPX with zero C dependencies.</p>
-        <div class="hero__actions">
-          <a class="key key--primary" href="https://github.com/jojin1709/rqem/releases/latest">Download RQEM-Setup.exe</a>
-          <div class="cmd-chip">
-            <code id="install-cmd">cargo install rqem-cli</code>
-            <button class="key key--sm" type="button" data-copy="cargo install rqem-cli">Copy</button>
+        <div class="hero__stage">
+          <div>
+            <div class="hero__mark">
+              <img src="./assets/logo.png" alt="RQEM emblem" width="52" height="52" />
+              <span class="hero__ver">Rust Quick Emulator v0.1.0</span>
+            </div>
+            <h1 class="hero__head">Pure-Rust x86_64 virtualization on Windows.</h1>
+            <p class="hero__lead">Boot real Linux kernels under WHPX with zero C dependencies.</p>
+            <div class="hero__actions">
+              <a class="key key--primary" href="https://github.com/jojin1709/rqem/releases/latest">Download RQEM-Setup.exe</a>
+              <div class="cmd-chip">
+                <code id="install-cmd">cargo install rqem-cli</code>
+                <button class="key key--sm" type="button" data-copy="cargo install rqem-cli">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="graphite" aria-label="Interactive RQEM VM console preview">
+            <div class="graphite__bar">
+              <span>WHPX Session</span>
+              <div class="graphite__tabs" role="tablist" aria-label="Console views">
+                <button class="graphite__tab" type="button" role="tab" aria-selected="true" aria-controls="hero-boot" id="htab-boot">Alpine 6.12</button>
+                <button class="graphite__tab" type="button" role="tab" aria-selected="false" aria-controls="hero-pci" id="htab-pci">Pci bus</button>
+                <button class="graphite__tab" type="button" role="tab" aria-selected="false" aria-controls="hero-net" id="htab-net">Networking</button>
+              </div>
+            </div>
+            <div class="panel" id="hero-boot" role="tabpanel" aria-labelledby="htab-boot">
+              <pre><code><span class="comment"># rqem run --nographic --accel whpx --kernel vmlinuz-virt</span>
+<span class="token">[rqem]</span> backend: whpx (WinHvPlatform)
+[    0.000000] Linux version 6.12.115-0-virt (Alpine 14.2.0)
+[    0.000000] printk: legacy console [ttyS0] enabled
+[    0.260000] serial8250: ttyS0 at I/O 0x3f8 (irq = 4) is a 16550A
+[    0.580000] Run /bin/sh as init process
+~ # <span class="token">echo RQEM_BOOT_OK</span>
+RQEM_BOOT_OK</code></pre>
+            </div>
+            <div class="panel" id="hero-pci" role="tabpanel" aria-labelledby="htab-pci" hidden>
+              <pre><code><span class="comment"># Emulated PCI devices enumerated on guest boot</span>
+<span class="token">00:00.0</span> Host bridge: Intel 440FX
+<span class="token">00:01.0</span> VGA compatible: Bochs VBE (FB BAR0=0x80000000)
+<span class="token">00:02.0</span> VirtIO 1.0 net: mac=52:54:00:12:34:56 (BAR0=0x81010000)
+<span class="token">00:03.0</span> Audio: Intel AC97 (cpal host sink, IO=0xe000)</code></pre>
+            </div>
+            <div class="panel" id="hero-net" role="tabpanel" aria-labelledby="htab-net" hidden>
+              <pre><code><span class="comment"># Pure-Rust userspace NAT (zero TAP driver required)</span>
+<span class="token">gateway</span>  10.0.2.2
+<span class="token">guest</span>    10.0.2.15/24 (DHCP)
+<span class="token">dns</span>      10.0.2.3
+<span class="token">protos</span>   ARP, DHCP, DNS, ICMP, TCP, UDP</code></pre>
+            </div>
           </div>
         </div>
+
         <div class="stats" aria-label="Project facts">
           <div>
             <div class="stat__val">8</div>
@@ -61,37 +104,54 @@
     <section class="section" id="compare">
       <div class="wrap">
         <div class="section__head">
-          <h2>Before and after</h2>
-          <p class="section__sub">A single Rust workspace replaces C build toolchains and kernel network drivers.</p>
+          <h2>Why RQEM over VirtualBox, VMware, and QEMU</h2>
+          <p class="section__sub">A single pure-Rust workspace using Windows WHPX and userspace SLIRP NAT instead of kernel drivers or C toolchains.</p>
         </div>
         <table class="ledger">
           <thead>
             <tr>
-              <th>Layer</th>
-              <th>Traditional C VMM setup</th>
+              <th>Dimension</th>
               <th>RQEM v0.1.0</th>
+              <th>VirtualBox</th>
+              <th>VMware Workstation</th>
+              <th>QEMU (Windows)</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td>Toolchain</td>
-              <td>Meson, Ninja, GCC/MSVC, glib</td>
-              <td class="mono">cargo build --release</td>
-            </tr>
             <tr class="is-highlight">
+              <td>Implementation</td>
+              <td>Pure Rust (8 crates, 0 C deps)</td>
+              <td>C / C++ monolith</td>
+              <td>Closed-source C / C++</td>
+              <td>C + Meson + glib + MSYS2</td>
+            </tr>
+            <tr>
               <td>Hypervisor</td>
-              <td>External driver or QEMU binary</td>
-              <td>Native Windows <span class="mono">WHPX</span> + pure-Rust <span class="mono">TCG</span> fallback</td>
+              <td>Native <span class="mono">WHPX</span> + Rust <span class="mono">TCG</span></td>
+              <td>Kernel driver (<span class="mono">VBoxSup</span>) or NEM</td>
+              <td>WHPX or proprietary VMM</td>
+              <td>WHPX / HAXM / C TCG</td>
             </tr>
             <tr>
               <td>Networking</td>
-              <td>TAP-Windows adapter install</td>
-              <td>Userspace <span class="mono">SLIRP</span> NAT (<span class="mono">10.0.2.0/24</span>)</td>
+              <td>Pure-Rust userspace <span class="mono">SLIRP</span> NAT</td>
+              <td>VirtualBox NDIS kernel filter</td>
+              <td>VMnet kernel bridge/NAT</td>
+              <td>C libslirp or TAP-Windows</td>
             </tr>
             <tr>
-              <td>Audio</td>
-              <td>Platform glue libraries</td>
-              <td>Intel AC97 routed through <span class="mono">cpal</span></td>
+              <td>Embeddable SDK</td>
+              <td>Modular crates on <span class="mono">crates.io</span></td>
+              <td>COM / XPCOM bindings</td>
+              <td>Proprietary VIX API</td>
+              <td>External subprocess only</td>
+            </tr>
+            <tr>
+              <td>License</td>
+              <td class="mono">GPL-2.0-or-later</td>
+              <td>GPL-3.0 (ExtPack proprietary)</td>
+              <td>Proprietary (Broadcom)</td>
+              <td class="mono">GPL-2.0-only</td>
             </tr>
           </tbody>
         </table>
@@ -248,25 +308,21 @@
       <div class="wrap close-grid">
         <div class="close-copy">
           <h2>Run RQEM on Windows</h2>
-          <p>Install with the signed-ready Inno Setup package, unpack the portable zip, or build directly from crates.io.</p>
+          <p>Install with the Inno Setup package, unpack the portable zip, or install from crates.io.</p>
           <div class="close-actions">
             <a class="key key--primary" href="https://github.com/jojin1709/rqem/releases/latest">Download RQEM-Setup.exe</a>
             <a class="key" href="https://crates.io/crates/rqem-cli">View on crates.io</a>
           </div>
         </div>
 
-        <div class="graphite" aria-label="Verified Alpine Linux 6.12 WHPX serial boot output">
+        <div class="graphite" aria-label="Automated WHPX integration test command">
           <div class="graphite__bar">
-            <span>ttyS0 serial output (WHPX)</span>
-            <span>Alpine Linux 3.21</span>
+            <span>Integration test</span>
+            <span>cargo test</span>
           </div>
-          <pre><code><span class="token">[rqem]</span> backend: whpx
-[    0.000000] Linux version 6.12.115-0-virt (Alpine 14.2.0)
-[    0.000000] printk: legacy console [ttyS0] enabled
-[    0.260000] serial8250: ttyS0 at I/O 0x3f8 (irq = 4) is a 16550A
-[    0.580000] Run /bin/sh as init process
-~ # <span class="token">echo RQEM_BOOT_OK</span>
-RQEM_BOOT_OK</code></pre>
+          <pre><code><span class="comment"># Verified end-to-end WHPX boot test in rqem-cli</span>
+<span class="token">cargo</span> test -p rqem-cli --test linux_boot_whpx -- --ignored --nocapture
+test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span></code></pre>
         </div>
       </div>
     </section>
@@ -276,7 +332,7 @@ RQEM_BOOT_OK</code></pre>
     <div class="wrap footer__grid">
       <div>
         <a class="brand" href="#top">
-          <img src="./assets/logo.png" alt="RQEM logo" width="24" height="24" />
+          <img src="./assets/logo.png" alt="RQEM logo" width="28" height="28" />
           <span>RQEM</span>
         </a>
         <p class="footer__note">Developed by Jojin John. Released under GPL-2.0-or-later.</p>
@@ -309,7 +365,6 @@ RQEM_BOOT_OK</code></pre>
   </footer>
 
   <script>
-    // Copy buttons
     document.querySelectorAll('[data-copy]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const text = btn.getAttribute('data-copy');
@@ -322,107 +377,20 @@ RQEM_BOOT_OK</code></pre>
       });
     });
 
-    // Switcher tabs
-    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
-    tabs.forEach((tab) => {
-      tab.addEventListener('click', () => {
-        tabs.forEach((t) => {
-          const selected = t === tab;
-          t.setAttribute('aria-selected', selected ? 'true' : 'false');
-          const panel = document.getElementById(t.getAttribute('aria-controls'));
-          if (panel) panel.hidden = !selected;
+    // Bind each tablist independently so hero console tabs and workspace tabs work separately
+    document.querySelectorAll('[role="tablist"]').forEach((tablist) => {
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          tabs.forEach((t) => {
+            const selected = t === tab;
+            t.setAttribute('aria-selected', selected ? 'true' : 'false');
+            const panel = document.getElementById(t.getAttribute('aria-controls'));
+            if (panel) panel.hidden = !selected;
+          });
         });
       });
     });
-
-    // Cobalt 8x16 ASCII field on hero canvas (pauses off-screen and honors reduced motion)
-    (() => {
-      const canvas = document.getElementById('ascii-field');
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      const cs = getComputedStyle(document.documentElement);
-      const colors = [
-        cs.getPropertyValue('--color-glyph-1').trim(),
-        cs.getPropertyValue('--color-glyph-2').trim(),
-        cs.getPropertyValue('--color-glyph-3').trim(),
-        cs.getPropertyValue('--color-glyph-4').trim(),
-      ];
-      const ramp = ' .:-=+*#%@';
-      const cellW = 8;
-      const cellH = 16;
-      let width = 0;
-      let height = 0;
-      let pointerX = -9999;
-      let pointerY = -9999;
-      let visible = true;
-      let t = 0;
-
-      function resize() {
-        const rect = canvas.parentElement.getBoundingClientRect();
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        width = Math.max(1, Math.floor(rect.width));
-        height = Math.max(1, Math.floor(rect.height));
-        canvas.width = width * dpr;
-        canvas.height = height * dpr;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.font = '12px "JetBrains Mono", monospace';
-        ctx.textBaseline = 'top';
-      }
-
-      function draw(step) {
-        ctx.clearRect(0, 0, width, height);
-        const cols = Math.ceil(width / cellW);
-        const rows = Math.ceil(height / cellH);
-        for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < cols; c++) {
-            const x = c * cellW;
-            const y = r * cellH;
-            // Flow from right side so headline on left stays crisp and legible
-            const bias = Math.max(0, (c / cols - 0.38) * 1.45);
-            if (bias <= 0.05) continue;
-            const wave = Math.sin(c * 0.14 - step * 0.04) * Math.cos(r * 0.22 + step * 0.02);
-            const dx = x - pointerX;
-            const dy = y - pointerY;
-            const lens = Math.exp(-(dx * dx + dy * dy) / 14000) * 0.55;
-            const v = Math.min(0.99, Math.max(0, (wave * 0.5 + 0.5) * bias + lens));
-            if (v < 0.14) continue;
-            const ch = ramp[Math.floor(v * (ramp.length - 1))];
-            const ci = Math.min(colors.length - 1, Math.floor(v * colors.length));
-            ctx.fillStyle = colors[ci];
-            ctx.fillText(ch, x, y);
-          }
-        }
-      }
-
-      resize();
-      window.addEventListener('resize', resize, { passive: true });
-      canvas.parentElement.addEventListener('pointermove', (e) => {
-        const rect = canvas.parentElement.getBoundingClientRect();
-        pointerX = e.clientX - rect.left;
-        pointerY = e.clientY - rect.top;
-      }, { passive: true });
-
-      const io = new IntersectionObserver((entries) => {
-        visible = entries[0] ? entries[0].isIntersecting : true;
-      });
-      io.observe(canvas.parentElement);
-
-      draw(0);
-      if (!reduced) {
-        let last = 0;
-        function frame(now) {
-          if (visible && now - last >= 33) {
-            last = now;
-            t += 1;
-            draw(t);
-          }
-          requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-      }
-    })();
   </script>
 </body>
 </html>
