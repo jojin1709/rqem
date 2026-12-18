@@ -2,6 +2,17 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.5.1] - 2026-12-18
+
+### Added
+- UEFI firmware integration (`--uefi`, `--uefi-code`) booting `edk2-x86_64-code.fd` through SEC, PEI, DXE, GOP, and BDS while preserving SeaBIOS (`--bios`) and direct `--kernel` boot.
+- QEMU `fw_cfg` PIO/DMA (`0x510..0x51B`), PIIX4 PM + 3.579545 MHz ACPI PM timer (`0x600..0x640`), debugcon `0x402`, and 64-bit PCI MMIO window (`0x8_0000_0000`).
+- Automated WHPX integration tests `edk2_uefi_boots_to_dxe_bds_whpx` and `edk2_uefi_executes_bootx64_from_virtio_blk_whpx`.
+
+### Fixed
+- VirtIO 1.0 PCI capability offsets (`write_virtio_caps_at`) and non-transitional Subsystem Device ID (`0x1100 >= 0x40`) so EDK II `Virtio10.efi` + `VirtioBlkDxe.efi` bind `virtio-blk-pci` and execute `\EFI\BOOT\BOOTX64.EFI`.
+- VGA `BAR0`/`BAR2` non-overlapping layout, `VgaRegBar` `0x500` stride, `CmosRtc` `0x34/0x35` RAM size + `0x0D`/`0x0A` read-only bits, and WHPX `WHV_EMULATOR_STATUS` string I/O check.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

@@ -116,7 +116,7 @@ impl PciFunction {
                     }
                 }
                 None => {
-                    self.space[off..off + 4].fill(0xFF);
+                    self.space[off..off + 4].fill(0x00);
                 }
             }
         }
@@ -191,7 +191,8 @@ impl PciBus {
         let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1042, 0x0001_0000, 0x01);
         func.space[0x06] = 0x10; // PCI_STATUS_CAP_LIST
         func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
-        func.space[0x2E..0x30].copy_from_slice(&0x0002u16.to_le_bytes());
+        // VirtIO 1.0 PCI §4.1.2.1: non-transitional Subsystem Device ID >= 0x40 (OVMF Virtio10Dxe requires > 0x3F).
+        func.space[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
         func.space[0x3C] = 10; // interrupt line (INTx -> IRQ10)
         func.space[0x3D] = 1; // interrupt pin INTA
         func.space[0x34] = 0x40; // capability pointer
@@ -220,7 +221,8 @@ impl PciBus {
         let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1041, 0x0002_0000, 0x01);
         func.space[0x06] = 0x10; // PCI_STATUS_CAP_LIST
         func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
-        func.space[0x2E..0x30].copy_from_slice(&0x0001u16.to_le_bytes());
+        // VirtIO 1.0 PCI §4.1.2.1: non-transitional Subsystem Device ID >= 0x40 (OVMF Virtio10Dxe requires > 0x3F).
+        func.space[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
         func.space[0x3C] = 11; // interrupt line (INTx -> IRQ11)
         func.space[0x3D] = 1;
         func.space[0x34] = 0x40;
@@ -268,6 +270,22 @@ impl PciBus {
         Ok((dev, bm_bar))
     }
 
+    /// Add minimal PIIX3 ISA bridge (`00:01.0`, 8086:7000) and PIIX4 Power
+    /// Management (`00:01.3`, 8086:7113) with `PMBA = 0x601` (`0x600` IO base)
+    /// and `PMREGMISC = 0x01` (`PMIOSE`). Required by EDK II `AcpiTimerLib`.
+    pub fn add_piix4_pm(&mut self) {
+        let mut isa = PciFunction::new(0, 1, 0, 0x8086, 0x7000, 0x0006_0100, 0x00);
+        isa.space[0x0E] = 0x80; // multifunction
+        isa.sync_bar_space();
+        self.entries.push(PciEntry::new(isa));
+
+        let mut pm = PciFunction::new(0, 1, 3, 0x8086, 0x7113, 0x0006_8000, 0x03);
+        pm.space[0x40..0x44].copy_from_slice(&0x0000_0601u32.to_le_bytes()); // PMBA = 0x600 | IO
+        pm.space[0x80] = 0x01; // PMREGMISC: PMIOSE
+        pm.sync_bar_space();
+        self.entries.push(PciEntry::new(pm));
+    }
+
     /// Add a QEMU-standard VGA device (1234:1111): BAR0 = 16 MiB linear
     /// framebuffer, BAR1 = IO (nominal), BAR2 = MMIO dispi registers.
     /// Returns `(device_number, fb_bar, reg_bar)`.
@@ -277,8 +295,8 @@ impl PciBus {
         let fb_bar = self.alloc_aperture(fb_size, fb_size);
         let reg_bar = self.alloc_aperture(0x1000, 0x1000);
         let mut func = PciFunction::new(0, dev, 0, 0x1234, 0x1111, 0x0003_0000, 0x00);
-        func.bars[0] = Some(PciBar::mem64(fb_size, fb_bar));
-        func.bars[1] = Some(PciBar::io(0x100, 0xE000));
+        func.bars[0] = Some(PciBar::mem32(fb_size, fb_bar));
+        func.bars[1] = None;
         func.bars[2] = Some(PciBar::mem32(0x1000, reg_bar));
         func.sync_bar_space();
         let mut entry = PciEntry::new(func);
@@ -331,7 +349,7 @@ impl PciBus {
             }
             return match &e.func.bars[idx] {
                 Some(b) => b.low_dword(),
-                None => 0xFFFF_FFFF,
+                None => 0x0000_0000,
             };
         }
         u32::from_le_bytes([
@@ -447,9 +465,10 @@ fn write_virtio_caps(space: &mut [u8; 256]) {
 }
 
 fn write_virtio_caps_at(space: &mut [u8; 256], isr_off: u32, dev_off: u32) {
-    // Capability chain at 0x40: COMMON(0x40) -> NOTIFY(0x48) -> ISR(0x58)
-    // -> DEVICE(0x60) -> 0. Each cap: [id=0x09, next, type, bar, off_lo..]
-    // notify cap carries notify_off_multiplier after the length field.
+    // VirtIO 1.0 PCI capability chain (spec §4.1.4):
+    // 0x40 COMMON(16B) -> 0x50 NOTIFY(20B) -> 0x64 ISR(16B) -> 0x74 DEVICE(16B) -> 0.
+    // Layout: [0]=0x09, [1]=next, [2]=cap_len, [3]=cfg_type, [4]=bar,
+    //         [5]=id, [6..8]=pad, [8..12]=offset, [12..16]=length, ([16..20]=notify_mult).
     let cap = |space: &mut [u8; 256],
                off: usize,
                next: u8,
@@ -457,28 +476,62 @@ fn write_virtio_caps_at(space: &mut [u8; 256], isr_off: u32, dev_off: u32) {
                bar_off: u32,
                len: u32,
                mult: Option<u32>| {
+        let cap_len: u8 = if mult.is_some() { 20 } else { 16 };
         space[off] = 0x09;
         space[off + 1] = next;
-        space[off + 2] = ty;
-        space[off + 3] = 0; // BAR index 0
-        space[off + 4..off + 8].copy_from_slice(&bar_off.to_le_bytes());
-        space[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+        space[off + 2] = cap_len;
+        space[off + 3] = ty;
+        space[off + 4] = 0; // BAR index 0
+        space[off + 5] = 0;
+        space[off + 6] = 0;
+        space[off + 7] = 0;
+        space[off + 8..off + 12].copy_from_slice(&bar_off.to_le_bytes());
+        space[off + 12..off + 16].copy_from_slice(&len.to_le_bytes());
         if let Some(m) = mult {
-            space[off + 12..off + 16].copy_from_slice(&m.to_le_bytes());
+            space[off + 16..off + 20].copy_from_slice(&m.to_le_bytes());
         }
     };
-    cap(space, 0x40, 0x48, 1, 0x0000, 0x1000, None); // COMMON_CFG
+    cap(space, 0x40, 0x50, 1, 0x0000, 0x1000, None); // COMMON_CFG
     cap(
         space,
-        0x48,
-        0x58,
+        0x50,
+        0x64,
         2,
         0x1000,
-        0x1000,
+        0x2000,
         Some(crate::virtio::VIRTIO_PCI_NOTIFY_MULTIPLIER),
     ); // NOTIFY_CFG
-    cap(space, 0x58, 0x60, 3, isr_off, 0x1000, None); // ISR_CFG
-    cap(space, 0x60, 0x00, 4, dev_off, 0x1000, None); // DEVICE_CFG
+    cap(space, 0x64, 0x74, 3, isr_off, 0x1000, None); // ISR_CFG
+    cap(space, 0x74, 0x00, 4, dev_off, 0x1000, None); // DEVICE_CFG
+}
+
+/// Minimal ACPI Power Management I/O block (`0x600..0x640`) for EDK II:
+/// exposes the 24-bit 3.579545 MHz PM timer at `0x608` (`PM1a_TMR`).
+pub struct AcpiPmIo {
+    epoch: std::time::Instant,
+}
+
+impl Default for AcpiPmIo {
+    fn default() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+        }
+    }
+}
+
+impl PioDevice for AcpiPmIo {
+    fn pio_read(&mut self, port: u16, _size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
+        match port {
+            0x608 => {
+                // 3.579545 MHz 24-bit ACPI PM timer
+                let ticks = (self.epoch.elapsed().as_secs_f64() * 3_579_545.0) as u64;
+                ticks & 0x00FF_FFFF
+            }
+            _ => 0,
+        }
+    }
+
+    fn pio_write(&mut self, _port: u16, _size: u8, _value: u64, _ctx: &mut BusCtx<'_>) {}
 }
 
 /// MMIO aperture router: one Machine region covering the whole PCI MMIO
@@ -666,9 +719,16 @@ mod tests {
             .unwrap();
         assert_eq!(dev, 1);
         assert_eq!(bar, PCI_MMIO_APERTURE_BASE);
-        // Vendor/device via config.
+        // Vendor/device/revision/subsystem via config (VirtIO 1.0 §4.1.2.1).
         assert_eq!(bus.config_read(0, dev, 0, 0x00, 2), 0x1AF4);
         assert_eq!(bus.config_read(0, dev, 0, 0x02, 2), 0x1042);
+        assert!(bus.config_read(0, dev, 0, 0x08, 1) >= 0x01);
+        assert_ne!(bus.config_read(0, dev, 0, 0x06, 2) & 0x10, 0);
+        assert_eq!(bus.config_read(0, dev, 0, 0x2C, 2), 0x1AF4);
+        assert!(
+            bus.config_read(0, dev, 0, 0x2E, 2) >= 0x40,
+            "VirtIO 1.0 non-transitional Subsystem Device ID must be >= 0x40 (OVMF Virtio10Dxe)"
+        );
         // BAR0 pre-assigned low dword.
         assert_eq!(
             bus.config_read(0, dev, 0, 0x10, 4),
@@ -686,12 +746,15 @@ mod tests {
             bus.config_read(0, dev, 0, 0x10, 4),
             ((bar as u32) | 4) as u64
         );
-        // Capability pointer + chain.
+        // Capability pointer + VirtIO 1.0 chain (0x40 COMMON -> 0x50 NOTIFY -> 0x64 ISR -> 0x74 DEVICE).
         assert_eq!(bus.config_read(0, dev, 0, 0x34, 1), 0x40);
         assert_eq!(bus.config_read(0, dev, 0, 0x40, 1), 0x09);
-        assert_eq!(bus.config_read(0, dev, 0, 0x42, 1), 1); // COMMON_CFG
-        assert_eq!(bus.config_read(0, dev, 0, 0x49, 1), 0x58); // next -> NOTIFY
-        assert_eq!(bus.config_read(0, dev, 0, 0x4A, 1), 2); // NOTIFY_CFG
+        assert_eq!(bus.config_read(0, dev, 0, 0x41, 1), 0x50); // next -> NOTIFY
+        assert_eq!(bus.config_read(0, dev, 0, 0x42, 1), 16); // cap_len
+        assert_eq!(bus.config_read(0, dev, 0, 0x43, 1), 1); // COMMON_CFG
+        assert_eq!(bus.config_read(0, dev, 0, 0x51, 1), 0x64); // next -> ISR
+        assert_eq!(bus.config_read(0, dev, 0, 0x52, 1), 20); // cap_len
+        assert_eq!(bus.config_read(0, dev, 0, 0x53, 1), 2); // NOTIFY_CFG
         let _ = std::fs::remove_file(path);
     }
 

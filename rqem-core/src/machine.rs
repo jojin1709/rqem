@@ -6,9 +6,16 @@
 //! registered port region, reads of unclaimed ports return all-ones.
 
 use crate::bus::{BusCtx, MmioDevice, PioDevice};
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::irq::IrqRouter;
 use crate::memory::GuestMemory;
+
+/// Read-only flash ROM region mapped at the top of the 4 GiB address space
+/// (e.g. `edk2-x86_64-code.fd` at `0x1_0000_0000 - len`).
+pub struct FlashRegion {
+    pub base_gpa: u64,
+    pub data: GuestMemory,
+}
 
 pub struct Machine {
     pub memory: GuestMemory,
@@ -19,6 +26,8 @@ pub struct Machine {
     /// Actually the i440FX top-of-4 GiB alias (`0xFFFC0000` for 256 KiB).
     /// Recorded when a BIOS is loaded so the WHPX backend can map it.
     pub bios_alias: Option<(u64, u64, u64)>,
+    /// UEFI firmware flash (`CODE`) mapped directly below 4 GiB.
+    pub uefi_flash: Option<FlashRegion>,
     /// Guest-physical holes carved out of RAM (e.g. legacy VGA window
     /// `0xA0000..0xC0000`): accesses route to MMIO regions instead of RAM.
     /// The WHPX backend also unmaps these pages so accesses exit.
@@ -33,6 +42,7 @@ impl Machine {
             pio_regions: Vec::new(),
             mmio_regions: Vec::new(),
             bios_alias: None,
+            uefi_flash: None,
             memory_holes: Vec::new(),
         }
     }
@@ -88,6 +98,22 @@ impl Machine {
         Ok(gpa)
     }
 
+    /// Load a UEFI firmware flash image (`edk2-x86_64-code.fd`) at the top
+    /// of the 4 GiB address space (`0x1_0000_0000 - len`).
+    ///
+    /// Image must be non-empty, page-aligned (4 KiB), and at most 16 MiB.
+    pub fn load_uefi_code(&mut self, image: &[u8]) -> CoreResult<u64> {
+        const MAX_UEFI_FLASH: usize = 16 * 1024 * 1024;
+        if image.is_empty() || image.len() > MAX_UEFI_FLASH || !image.len().is_multiple_of(4096) {
+            return Err(CoreError::FirmwareTooLarge { len: image.len() });
+        }
+        let mut data = GuestMemory::new(image.len());
+        data.write_bytes(0, image)?;
+        let base_gpa = 0x1_0000_0000u64 - image.len() as u64;
+        self.uefi_flash = Some(FlashRegion { base_gpa, data });
+        Ok(base_gpa)
+    }
+
     /// PIO read. Unclaimed ports read as all-ones (real bus behaviour).
     pub fn pio_read(&mut self, port: u16, size: u8) -> u64 {
         let end = port as u32 + size as u32;
@@ -131,6 +157,14 @@ impl Machine {
         let Some(end) = gpa.checked_add(size as u64) else {
             return 0;
         };
+        if let Some(flash) = &self.uefi_flash {
+            if gpa >= flash.base_gpa && end <= flash.base_gpa + flash.data.size() {
+                return flash
+                    .data
+                    .read_uint(gpa - flash.base_gpa, size)
+                    .unwrap_or(0);
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -152,6 +186,12 @@ impl Machine {
         let Some(end) = gpa.checked_add(size as u64) else {
             return false;
         };
+        if let Some(flash) = &self.uefi_flash {
+            if gpa >= flash.base_gpa && end <= flash.base_gpa + flash.data.size() {
+                // Read-only UEFI CODE flash: ignore writes cleanly (CFI probe).
+                return true;
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -173,6 +213,11 @@ impl Machine {
         let Some(end) = gpa.checked_add(size as u64) else {
             return false;
         };
+        if let Some(flash) = &self.uefi_flash {
+            if gpa >= flash.base_gpa && end <= flash.base_gpa + flash.data.size() {
+                return true;
+            }
+        }
         self.mmio_regions
             .iter()
             .any(|(base, len, _)| gpa >= *base && end <= base + len)
@@ -195,5 +240,29 @@ impl Machine {
             let mut ctx = BusCtx { irq, mem };
             dev.tick(&mut ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_uefi_code_places_at_top_of_4gib_and_maps_mmio() {
+        let mut m = Machine::new(2 * 1024 * 1024);
+        assert!(m.load_uefi_code(&[]).is_err(), "empty image rejected");
+        assert!(
+            m.load_uefi_code(&[0u8; 4097]).is_err(),
+            "non-page-aligned image rejected"
+        );
+        let mut img = vec![0x90u8; 64 * 1024];
+        img[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let base = m.load_uefi_code(&img).unwrap();
+        assert_eq!(base, 0xFFFF_0000);
+        assert!(m.is_mapped(base, 4));
+        assert_eq!(m.mmio_read(base, 4), 0x1234_5678);
+        // Read-only flash ignores writes cleanly without faulting.
+        assert!(m.mmio_write(base, 4, 0xDEAD_BEEF));
+        assert_eq!(m.mmio_read(base, 4), 0x1234_5678);
     }
 }

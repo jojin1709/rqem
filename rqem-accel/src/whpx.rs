@@ -461,10 +461,27 @@ impl WhpxBackend {
                 }
             }
         }
+        if let Some(flash) = &machine.uefi_flash {
+            unsafe {
+                WHvMapGpaRange(
+                    self.partition,
+                    flash.data.as_ptr() as *const c_void,
+                    flash.base_gpa,
+                    flash.data.size(),
+                    WHV_MAP_GPA_RANGE_FLAGS(1 | 4), // Read|Execute
+                )
+            }
+            .map_err(|e| {
+                format!(
+                    "WHvMapGpaRange(UEFI flash @ {:#x}) failed: {e:?}",
+                    flash.base_gpa
+                )
+            })?;
+        }
         Ok(())
     }
 
-    fn seed_reset_registers(&self, verbose: bool) -> Result<(), String> {
+    fn seed_reset_registers(&self, cs_base: u64, verbose: bool) -> Result<(), String> {
         // Segment attribute packs (WHV_X64_SEGMENT_REGISTER bitfield order:
         // type|nonsystem|dpl|present|reserved|available|long|default|granularity):
         // code, 16-bit: type=0xB, nonsystem=1, present=1 -> 0x9B
@@ -480,7 +497,7 @@ impl WhpxBackend {
             reg_u64(WHvX64RegisterRdi, 0),
             reg_u64(WHvX64RegisterRbp, 0),
             reg_u64(WHvX64RegisterRflags, 0x0002),
-            reg_segment(WHvX64RegisterCs, RESET_CS_BASE, 0xFFFF, 0xF000, 0x9B),
+            reg_segment(WHvX64RegisterCs, cs_base, 0xFFFF, 0xF000, 0x9B),
             reg_segment(WHvX64RegisterSs, 0, 0xFFFF, 0x0000, 0x93),
         ];
         set_regs(self.partition, &regs)?;
@@ -714,11 +731,15 @@ impl HypervisorBackend for WhpxBackend {
             partition: WHV_PARTITION_HANDLE,
             ram_size: u64,
             bios_alias: Option<(u64, u64)>,
+            uefi_flash: Option<(u64, u64)>,
         }
         impl Drop for GpaMapGuard {
             fn drop(&mut self) {
                 let _ = unsafe { WHvUnmapGpaRange(self.partition, 0, self.ram_size) };
                 if let Some((gpa, len)) = self.bios_alias {
+                    let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
+                }
+                if let Some((gpa, len)) = self.uefi_flash {
                     let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
                 }
             }
@@ -735,10 +756,19 @@ impl HypervisorBackend for WhpxBackend {
                     None
                 }
             }),
+            uefi_flash: machine
+                .uefi_flash
+                .as_ref()
+                .map(|f| (f.base_gpa, f.data.size())),
         };
         match opts.entry {
             rqem_core::linux_boot::EntryPoint::BiosReset => {
-                self.seed_reset_registers(opts.verbose)?;
+                let cs_base = if machine.uefi_flash.is_some() {
+                    0xFFFF_0000
+                } else {
+                    RESET_CS_BASE
+                };
+                self.seed_reset_registers(cs_base, opts.verbose)?;
             }
             rqem_core::linux_boot::EntryPoint::Linux(entry) => {
                 self.seed_linux_entry(&entry, opts.verbose)?;
@@ -910,10 +940,11 @@ impl HypervisorBackend for WhpxBackend {
                             )
                         }
                         .map_err(|e| format!("WHvEmulatorTryIoEmulation failed: {e:?}"))?;
-                        let code = unsafe { status.AsUINT32 } & 0x7;
-                        if code != 0 {
+                        let raw_status = unsafe { status.AsUINT32 };
+                        let ok = (raw_status & 1) != 0;
+                        if !ok {
                             return Err(format!(
-                                "string I/O emulation unhandled (status={code}) port={:#x} after {} exits",
+                                "string I/O emulation unhandled (status={raw_status:#x}) port={:#x} after {} exits",
                                 ctx.PortNumber, stats.exits
                             ));
                         }
@@ -957,21 +988,22 @@ impl HypervisorBackend for WhpxBackend {
                         )
                     }
                     .map_err(|e| format!("WHvEmulatorTryMmioEmulation failed: {e:?}"))?;
-                    let code = unsafe { status.AsUINT32 } & 0x7;
+                    let raw_status = unsafe { status.AsUINT32 };
+                    let ok = (raw_status & 1) != 0;
                     let emulator_ran = emu_ctx.set_regs_count > regs_before;
-                    if code != 0 && !emulator_ran {
+                    if !ok && !emulator_ran {
                         // Emulator declined without executing: run the single
                         // instruction through the rqem-tcg interpreter, which
                         // routes the same access through Machine.
                         self.interp_fallback(&exit, machine).map_err(|e| {
                             format!(
-                                "MMIO emulation unhandled (status={code}) gpa={:#x} gva={:#x}, interpreter fallback failed: {e}",
+                                "MMIO emulation unhandled (status={raw_status:#x}) gpa={:#x} gva={:#x}, interpreter fallback failed: {e}",
                                 ctx.Gpa, ctx.Gva
                             )
                         })?;
-                    } else if code != 0 && opts.verbose {
+                    } else if !ok && opts.verbose {
                         eprintln!(
-                            "[rqem-whpx] warning: MMIO emulator status={code} but register writeback observed; assuming executed gpa={:#x}",
+                            "[rqem-whpx] warning: MMIO emulator status={raw_status:#x} but register writeback observed; assuming executed gpa={:#x}",
                             ctx.Gpa
                         );
                     }

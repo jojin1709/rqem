@@ -18,7 +18,8 @@ RQEM emulates a single-vCPU x86_64 i440FX-style PC platform (`Machine` in `rqem-
 | **PCI Bus & ECAM** (`0xCF8/0xCFC`, `0xE000_0000`) | **Implemented (Type 0)** | `PciBus`, `PciHostBridge`, `PcieRootComplex`, `PciMmioRouter` (`rqem-devices/src/pci.rs`) with 32/64-bit BAR sizing and MMIO aperture (`0x8000_0000..0xE000_0000`). |
 | **VirtIO 1.0 Block & Net** | **Implemented (Modern PCI, INTx)** | `VirtioBlkPci` (`1AF4:1042`) and `VirtioNetPci` (`1AF4:1041`) (`rqem-devices/src/virtio.rs`) with `COMMON_CFG`, `NOTIFY_CFG`, `ISR_CFG`, `DEVICE_CFG`, descriptor bounds checks, and INTx (`IRQ10` / `IRQ11`). |
 | **MSI / MSI-X** | **Stubbed (registers only)** | `msix_config` and `queue_msix_vector` are readable/writable in VirtIO `common_cfg`, but there is no PCI MSI/MSI-X capability (`0x11`), table/PBA BAR, or hypervisor MSI injection. |
-| **Other PC Devices** | **Implemented** | `Serial16550` (`COM1` `0x3F8`, `IRQ4`), `CmosRtc` (`0x70/0x71`), `Ps2Controller` (`0x60/0x64`, `IRQ1`/`IRQ12`), `VgaDevice` (Bochs VBE + text mode), `Ac97` (`8086:2415` + `cpal`). |
+| **Other PC Devices** | **Implemented** | `Serial16550` (`COM1` `0x3F8`, `IRQ4`), `CmosRtc` (`0x70/0x71`, including `0x34/0x35` >16 MiB RAM and read-only `0x0D` VRT), `Ps2Controller` (`0x60/0x64`, `IRQ1`/`IRQ12`), `VgaDevice` (Bochs VBE + `0x500` MMIO + `DISPI_VIDEO_MEMORY_64K`), `Ac97` (`8086:2415` + `cpal`), `DebugCon` (`0x402`, `0xE9` readback), `FwCfg` (`0x510..0x51C` PIO+DMA), and `PIIX4 PM` (`00:01.3` + `0x608` ACPI PM Timer in UEFI mode). |
+| **UEFI Firmware** (`edk2-x86_64-code.fd`) | **Implemented (SEC/PEI/DXE/BDS)** | Loaded at `0xFFC8_4000..0x1_0000_0000` (`Machine::load_uefi_code`) via `--uefi` / `--uefi-code`; boots through SEC, PEI, DXE, QemuVideo GOP, and BDS under WHPX. SeaBIOS (`--bios`) preserved unchanged. |
 
 ---
 
@@ -59,7 +60,7 @@ RQEM emulates a single-vCPU x86_64 i440FX-style PC platform (`Machine` in `rqem-
 ## 5. ACPI & VirtIO Status
 
 - **ACPI:** Not yet implemented (`RSDP`/`RSDT`/`FADT`/`MADT` absent). Because MADT is absent, Linux uses 8259A virtual-wire PIC mode and skips IOAPIC setup.
-- **VirtIO:** VirtIO 1.0 modern PCI discovery (`PCI_STATUS_CAP_LIST` + capability chain `0x40->0x48->0x58->0x60`), `common_cfg` (`0x00..0x38`), `MAX_DESC_LEN` (16 MiB) descriptor bounds, checked sector arithmetic, device reset, and legacy INTx delivery are all verified by unit tests. MSI-X remains unimplemented (register stubs only).
+- **VirtIO:** VirtIO 1.0 modern PCI discovery (`PCI_STATUS_CAP_LIST` + capability chain `0x40->0x50->0x64->0x74`, Subsystem Device ID `0x1100 >= 0x40`), `common_cfg` (`0x00..0x38`), `MAX_DESC_LEN` (16 MiB) descriptor bounds, checked sector arithmetic, device reset, and legacy INTx delivery are all verified by unit tests and EDK II `Virtio10.efi` / `VirtioBlkDxe.efi` binding. MSI-X remains unimplemented (register stubs only).
 
 ---
 

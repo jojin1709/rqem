@@ -34,6 +34,8 @@ USAGE:
 OPTIONS:
     --bios <path>        Legacy BIOS image (default: firmware/bios-256k.bin).
                          Loaded at the top of the 1 MiB window, reset at F000:FFF0.
+    --uefi               Boot with UEFI firmware (default: firmware/edk2-x86_64-code.fd).
+    --uefi-code <path>   Custom UEFI CODE flash image (mapped below 4 GiB).
     --disk <path>        Disk image (raw or qcow2): virtio-blk PCI device.
     --cdrom <path>       CD-ROM ISO image: read-only virtio-blk PCI device.
     --kernel <path>      Linux bzImage: direct protected-mode boot (protocol >= 2.06),
@@ -57,6 +59,8 @@ OPTIONS:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunConfig {
     pub bios: Option<PathBuf>,
+    pub uefi: bool,
+    pub uefi_code: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub kernel: Option<PathBuf>,
@@ -85,6 +89,8 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             bios: None,
+            uefi: false,
+            uefi_code: None,
             disk: None,
             cdrom: None,
             kernel: None,
@@ -115,6 +121,11 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
         };
         match a.as_str() {
             "--bios" => cfg.bios = Some(PathBuf::from(take_value(&mut i, "--bios")?)),
+            "--uefi" => cfg.uefi = true,
+            "--uefi-code" => {
+                cfg.uefi = true;
+                cfg.uefi_code = Some(PathBuf::from(take_value(&mut i, "--uefi-code")?));
+            }
             "--disk" => cfg.disk = Some(PathBuf::from(take_value(&mut i, "--disk")?)),
             "--cdrom" => cfg.cdrom = Some(PathBuf::from(take_value(&mut i, "--cdrom")?)),
             "--kernel" => cfg.kernel = Some(PathBuf::from(take_value(&mut i, "--kernel")?)),
@@ -155,22 +166,27 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
     Ok(cfg)
 }
 
-fn default_bios_path() -> Option<PathBuf> {
-    let mut candidates = vec![PathBuf::from("firmware/bios-256k.bin")];
+fn default_firmware_path(filename: &str) -> Option<PathBuf> {
+    let rel = format!("firmware/{filename}");
+    let mut candidates = vec![PathBuf::from(&rel)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("firmware/bios-256k.bin"));
-            candidates.push(dir.join("../firmware/bios-256k.bin"));
+            candidates.push(dir.join(&rel));
+            candidates.push(dir.join("..").join(&rel));
+            // Release layout: <root>/target/release/rqem.exe -> <root>/firmware/
+            candidates.push(dir.join("../..").join(&rel));
         }
     }
-    candidates.push(PathBuf::from("pc-bios/bios-256k.bin"));
-    // Release layout: <root>/target/release/rqem.exe -> <root>/firmware/
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("../../firmware/bios-256k.bin"));
-        }
-    }
+    candidates.push(PathBuf::from("pc-bios").join(filename));
     candidates.into_iter().find(|p| p.exists())
+}
+
+fn default_bios_path() -> Option<PathBuf> {
+    default_firmware_path("bios-256k.bin")
+}
+
+fn default_uefi_path() -> Option<PathBuf> {
+    default_firmware_path("edk2-x86_64-code.fd")
 }
 
 struct BuiltMachine {
@@ -247,6 +263,19 @@ fn build_machine(
     );
     // One PCI bus behind CF8/CFC, ECAM, and the MMIO aperture router.
     let pci_bus = Arc::new(Mutex::new(rqem_devices::PciBus::new()));
+    if cfg.uefi || cfg.uefi_code.is_some() {
+        pci_bus.lock().unwrap().add_piix4_pm();
+        machine.register_pio(
+            0x600,
+            0x40,
+            Box::new(rqem_devices::pci::AcpiPmIo::default()),
+        );
+        machine.register_pio(
+            0x510,
+            12,
+            Box::new(rqem_devices::FwCfg::new(ram_bytes as u64)),
+        );
+    }
     machine.register_pio(
         0xCF8,
         8,
@@ -255,6 +284,12 @@ fn build_machine(
     machine.register_mmio(
         rqem_devices::pci::PCI_MMIO_APERTURE_BASE,
         rqem_devices::pci::PCI_MMIO_APERTURE_SIZE,
+        Box::new(rqem_devices::PciMmioRouter::new(Arc::clone(&pci_bus))),
+    );
+    // 64-bit PCI MMIO window used by EDK II PciBusDxe for mem64 BARs (VGA/VirtIO).
+    machine.register_mmio(
+        0x8_0000_0000,
+        0x8_0000_0000,
         Box::new(rqem_devices::PciMmioRouter::new(Arc::clone(&pci_bus))),
     );
     machine.register_mmio(
@@ -337,8 +372,14 @@ fn build_machine(
             rqem_devices::ac97::AC97_IO_BAR_ADDR
         );
     }
-    // Entry point: direct Linux bzImage boot if --kernel, else BIOS reset.
+    // Entry point: direct Linux bzImage boot if --kernel, UEFI flash if --uefi, else BIOS reset.
     let entry = if let Some(kernel_path) = &cfg.kernel {
+        if cfg.uefi || cfg.uefi_code.is_some() {
+            return Err("--uefi cannot be combined with --kernel".to_string());
+        }
+        if cfg.bios.is_some() {
+            return Err("--bios cannot be combined with --kernel".to_string());
+        }
         let kernel = std::fs::read(kernel_path)
             .map_err(|e| format!("cannot read kernel {}: {e}", kernel_path.display()))?;
         let initrd = match &cfg.initrd {
@@ -371,27 +412,51 @@ fn build_machine(
         if cfg.append.is_some() {
             eprintln!("[rqem] warning: --append ignored without --kernel");
         }
-        let bios_path = match &cfg.bios {
-            Some(p) => p.clone(),
-            None => default_bios_path().ok_or_else(|| {
-                "no BIOS found: pass --bios <path> or place bios-256k.bin in ./firmware/"
-                    .to_string()
-            })?,
-        };
-        let image = std::fs::read(&bios_path)
-            .map_err(|e| format!("cannot read BIOS {}: {e}", bios_path.display()))?;
-        let gpa = machine
-            .load_legacy_bios(&image)
-            .map_err(|e| format!("loading BIOS {}: {e}", bios_path.display()))?;
-        if cfg.verbose {
+        if cfg.uefi || cfg.uefi_code.is_some() {
+            if cfg.bios.is_some() {
+                return Err("--uefi cannot be combined with --bios".to_string());
+            }
+            let uefi_path = match &cfg.uefi_code {
+                Some(p) => p.clone(),
+                None => default_uefi_path().ok_or_else(|| {
+                    "no UEFI firmware found: pass --uefi-code <path> or place edk2-x86_64-code.fd in ./firmware/"
+                        .to_string()
+                })?,
+            };
+            let image = std::fs::read(&uefi_path)
+                .map_err(|e| format!("cannot read UEFI firmware {}: {e}", uefi_path.display()))?;
+            let gpa = machine
+                .load_uefi_code(&image)
+                .map_err(|e| format!("loading UEFI firmware {}: {e}", uefi_path.display()))?;
             eprintln!(
-                "[rqem] loaded BIOS {} ({} bytes) at GPA {gpa:#x}, reset vector {:#x}",
-                bios_path.display(),
+                "[rqem] loaded UEFI {} ({} bytes) at GPA {gpa:#x}..0x100000000",
+                uefi_path.display(),
                 image.len(),
-                rqem_core::vcpu::RESET_VECTOR_LINEAR
             );
+            rqem_core::EntryPoint::BiosReset
+        } else {
+            let bios_path = match &cfg.bios {
+                Some(p) => p.clone(),
+                None => default_bios_path().ok_or_else(|| {
+                    "no BIOS found: pass --bios <path> or place bios-256k.bin in ./firmware/"
+                        .to_string()
+                })?,
+            };
+            let image = std::fs::read(&bios_path)
+                .map_err(|e| format!("cannot read BIOS {}: {e}", bios_path.display()))?;
+            let gpa = machine
+                .load_legacy_bios(&image)
+                .map_err(|e| format!("loading BIOS {}: {e}", bios_path.display()))?;
+            if cfg.verbose {
+                eprintln!(
+                    "[rqem] loaded BIOS {} ({} bytes) at GPA {gpa:#x}, reset vector {:#x}",
+                    bios_path.display(),
+                    image.len(),
+                    rqem_core::vcpu::RESET_VECTOR_LINEAR
+                );
+            }
+            rqem_core::EntryPoint::BiosReset
         }
-        rqem_core::EntryPoint::BiosReset
     };
 
     // Attach virtio-blk PCI devices (BARs pre-assigned in the aperture;
@@ -874,5 +939,41 @@ mod tests {
             stop.load(Ordering::Acquire),
             "SLIRP stop flag must be set when build_machine fails midway"
         );
+    }
+
+    #[test]
+    fn parse_uefi_flags_and_reject_conflicts() {
+        let cfg = parse_args(&["--uefi".into(), "--nographic".into()]).unwrap();
+        assert!(cfg.uefi);
+        assert!(cfg.uefi_code.is_none());
+
+        let cfg2 = parse_args(&["--uefi-code".into(), "OVMF.fd".into()]).unwrap();
+        assert!(cfg2.uefi);
+        assert_eq!(cfg2.uefi_code.unwrap().to_string_lossy(), "OVMF.fd");
+
+        let gui = rqem_ui::GuiResources {
+            framebuffer: Arc::new(std::sync::RwLock::new(rqem_devices::Framebuffer::new(
+                640, 400,
+            ))),
+            vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
+            ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let conflict_bios = RunConfig {
+            uefi: true,
+            bios: Some(PathBuf::from("bios.bin")),
+            net: "none".into(),
+            audio: false,
+            ..Default::default()
+        };
+        assert!(build_machine(&conflict_bios, &gui, &stop).is_err());
+        let conflict_kernel = RunConfig {
+            uefi: true,
+            kernel: Some(PathBuf::from("bzImage")),
+            net: "none".into(),
+            audio: false,
+            ..Default::default()
+        };
+        assert!(build_machine(&conflict_kernel, &gui, &stop).is_err());
     }
 }

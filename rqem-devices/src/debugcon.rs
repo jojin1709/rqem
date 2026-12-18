@@ -20,7 +20,7 @@ impl DebugCon {
 
 impl PioDevice for DebugCon {
     fn pio_read(&mut self, _port: u16, _size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
-        0
+        0xE9
     }
 
     fn pio_write(&mut self, _port: u16, _size: u8, value: u64, _ctx: &mut BusCtx<'_>) {

@@ -261,7 +261,8 @@ impl VgaState {
 
     fn dispi_read(&mut self, index: u16) -> u16 {
         match index as usize {
-            DISPI_ID => 0xB0C5, // VBE_DISPI_ID5 (bochs)
+            DISPI_ID => 0xB0C5,                 // VBE_DISPI_ID5 (bochs)
+            10 => (VGA_FB_SIZE / 65536) as u16, // VBE_DISPI_INDEX_VIDEO_MEMORY_64K
             i if i < self.dispi.len() => self.dispi[i],
             _ => 0,
         }
@@ -453,12 +454,20 @@ pub struct VgaRegBar {
 impl MmioDevice for VgaRegBar {
     fn mmio_read(&mut self, off: u64, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
         let mut st = self.state.lock().unwrap();
-        let idx = (off / 4) as u16;
+        let idx = if off >= 0x500 {
+            ((off - 0x500) / 2) as u16
+        } else {
+            (off / 4) as u16
+        };
         (st.dispi_read(idx) as u64) & lane_mask64(size)
     }
     fn mmio_write(&mut self, off: u64, size: u8, val: u64, _ctx: &mut BusCtx<'_>) {
         let mut st = self.state.lock().unwrap();
-        let idx = (off / 4) as u16;
+        let idx = if off >= 0x500 {
+            ((off - 0x500) / 2) as u16
+        } else {
+            (off / 4) as u16
+        };
         let shift = ((off & 3) * 8) as u32;
         let cur = st.dispi_read(idx) as u32;
         let mask = (lane_mask64(size) as u32) << shift;

@@ -41,6 +41,12 @@ impl CmosRtc {
         regs[0x30] = (ext & 0xFF) as u8;
         regs[0x31] = ((ext >> 8) & 0xFF) as u8;
         regs[0x32] = 0x20; // century
+                           // RAM above 16 MiB in 64 KiB blocks (regs 0x34/0x35).
+        if extended_memory_kb > 15 * 1024 {
+            let above_16m_64k = ((extended_memory_kb - 15 * 1024) / 64).min(0xFFFF);
+            regs[0x34] = (above_16m_64k & 0xFF) as u8;
+            regs[0x35] = ((above_16m_64k >> 8) & 0xFF) as u8;
+        }
         let mut rtc = Self { index: 0, regs };
         rtc.update_checksum();
         rtc
@@ -70,7 +76,12 @@ impl PioDevice for CmosRtc {
             self.index = v; // bit7 = NMI enable, stored implicitly
         } else if port == 0x71 {
             let idx = (self.index & 0x7F) as usize;
-            self.regs[idx] = v;
+            // Register D (0x0D) VRT bit7 is read-only; Register A (0x0A) UIP bit7 is read-only.
+            self.regs[idx] = match idx {
+                0x0D => 0x80,
+                0x0A => v & 0x7F,
+                _ => v,
+            };
             if !(0x2E..=0x2F).contains(&idx) {
                 self.update_checksum();
             }
