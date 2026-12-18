@@ -2,6 +2,18 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.6.0] - 2026-12-18
+
+### Added
+- QCOW2 refcount table growth (`grow_refcount_table`) with contiguous cluster allocation, metadata self-refcounting, and freeing of old table clusters.
+- QCOW2 cluster reuse (`refcount == 0` scan), `increment_refcount` / `decrement_refcount`, and shared-cluster copy-on-write (`OFLAG_COPIED == 0` / `refcount > 1`).
+- Read-only QCOW2 backing-file chains with relative path resolution, `MAX_BACKING_DEPTH = 16` cycle protection, `OFLAG_ZERO` precedence, and COW prefill on partial writes.
+- `BlockError::InvalidMetadata` and strict header/table bounds and alignment validation for v2 and v3 QCOW2 images.
+
+### Fixed
+- Newly allocated QCOW2 refcount block clusters now receive self-refcount `1` on allocation.
+- Minimal 72-byte QCOW2 v2 headers no longer fail the 128-byte header read.
+
 ## [0.5.1] - 2026-12-18
 
 ### Added
