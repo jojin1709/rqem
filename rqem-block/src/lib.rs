@@ -28,6 +28,7 @@ pub enum BlockError {
     WriteToUnallocated { guest_offset: u64 },
     OutOfRange { offset: u64, len: usize, size: u64 },
     ReadOnly,
+    InvalidMetadata(String),
 }
 
 impl fmt::Display for BlockError {
@@ -55,6 +56,7 @@ impl fmt::Display for BlockError {
                 "block access out of range: offset={offset:#x} len={len} image_size={size:#x}"
             ),
             BlockError::ReadOnly => write!(f, "image opened read-only"),
+            BlockError::InvalidMetadata(msg) => write!(f, "invalid qcow2 metadata: {msg}"),
         }
     }
 }
@@ -103,17 +105,23 @@ pub fn open_image_readonly(path: &Path) -> BlockResult<Box<dyn BlockDevice>> {
 }
 
 fn open_image_mode(path: &Path, readonly: bool) -> BlockResult<Box<dyn BlockDevice>> {
+    open_image_with_depth(path, readonly, 0)
+}
+
+pub(crate) fn open_image_with_depth(
+    path: &Path,
+    readonly: bool,
+    depth: usize,
+) -> BlockResult<Box<dyn BlockDevice>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
     drop(f);
     if n == 4 && &magic == b"QFI\xfb" {
-        if readonly {
-            Ok(Box::new(Qcow2Image::open_readonly(path)?))
-        } else {
-            Ok(Box::new(Qcow2Image::open(path)?))
-        }
+        Ok(Box::new(Qcow2Image::open_with_depth(
+            path, !readonly, depth,
+        )?))
     } else if readonly {
         Ok(Box::new(RawImage::open_readonly(path)?))
     } else {
