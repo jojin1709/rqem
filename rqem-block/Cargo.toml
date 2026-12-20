@@ -8,7 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Disk image loading for RQEM: raw and qcow2 (read, write to allocated clusters)"
+description = "Disk image loading for RQEM: raw, qcow2 (COW + compressed), vdi, vmdk, vhd, vhdx"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

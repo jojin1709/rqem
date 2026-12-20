@@ -30,6 +30,11 @@ RQEM (Rust Quick Emulator) v0.1 — x86_64 system emulation, inspired by QEMU 11
 
 USAGE:
     rqem run [OPTIONS]
+    rqem img info <path>
+    rqem img create <path> <size_mib>
+    rqem img resize <path> <new_size_mib>
+    rqem img convert <src> <dst.raw>
+    rqem img check <path>
 
 OPTIONS:
     --bios <path>        Legacy BIOS image (default: firmware/bios-256k.bin).
@@ -52,6 +57,8 @@ OPTIONS:
     --version            Print version and exit.
     --memory-mib <n>     Guest RAM in MiB (default: 128).
     --cpus <n>           Virtual CPU count (default: 1; SMP >1 not yet supported).
+    --cpu-cap <1..100>   CPU execution cap percentage (default: 100 = unthrottled).
+    --hostfwd <h:g>      Forward host TCP 127.0.0.1:<h> to guest 10.0.2.15:<g>.
     --accel <name>       auto (default) | whpx | tcg
     --max-exits <n>      Stop after n exits (whpx) / instructions (tcg). For smoke tests.
     -v, --verbose        Log early VM exits and device traffic.
@@ -161,6 +168,21 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
                 let v = take_value(&mut i, "--max-exits")?;
                 cfg.max_exits = Some(v.parse().map_err(|_| format!("bad --max-exits '{v}'"))?);
             }
+            "--cpu-cap" => {
+                let v = take_value(&mut i, "--cpu-cap")?;
+                let n: u8 = v.parse().map_err(|_| format!("bad --cpu-cap '{v}'"))?;
+                if !(1..=100).contains(&n) {
+                    return Err(format!("--cpu-cap must be between 1 and 100 (got {n})"));
+                }
+                cfg.cpu_cap_pct = n;
+            }
+            "--hostfwd" => {
+                let v = take_value(&mut i, "--hostfwd")?;
+                let rule = rqem_net::PortForwardRule::parse(&v).ok_or_else(|| {
+                    format!("bad --hostfwd '{v}' (expected <host_port>:<guest_port>)")
+                })?;
+                cfg.port_forwards.push(rule);
+            }
             "-v" | "--verbose" => cfg.verbose = true,
             "--nographic" => cfg.nographic = true,
             "--net" => {
@@ -185,6 +207,201 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
         i += 1;
     }
     Ok(cfg)
+}
+
+fn run_img_cli(args: &[String]) -> ExitCode {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "info" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("usage: rqem img info <path>");
+                return ExitCode::from(2);
+            };
+            let p = std::path::Path::new(path);
+            let file_size = match std::fs::metadata(p) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    eprintln!("error: cannot stat {}: {e}", p.display());
+                    return ExitCode::from(1);
+                }
+            };
+            match rqem_block::open_image_readonly(p) {
+                Ok(dev) => {
+                    let vbytes = dev.size_bytes();
+                    println!("file:         {}", p.display());
+                    println!(
+                        "virtual_size: {} bytes ({:.2} MiB)",
+                        vbytes,
+                        vbytes as f64 / (1024.0 * 1024.0)
+                    );
+                    println!(
+                        "disk_size:    {} bytes ({:.2} MiB)",
+                        file_size,
+                        file_size as f64 / (1024.0 * 1024.0)
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: cannot open {}: {e}", p.display());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "create" => {
+            let (Some(path), Some(mib_str)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: rqem img create <path> <size_mib>");
+                return ExitCode::from(2);
+            };
+            let Ok(mib) = mib_str.parse::<u64>() else {
+                eprintln!("error: invalid size_mib '{mib_str}'");
+                return ExitCode::from(2);
+            };
+            if mib == 0 {
+                eprintln!("error: size_mib must be > 0");
+                return ExitCode::from(2);
+            }
+            let bytes = match mib.checked_mul(1024 * 1024) {
+                Some(b) => b,
+                None => {
+                    eprintln!("error: size_mib overflow");
+                    return ExitCode::from(2);
+                }
+            };
+            match std::fs::File::create_new(path).and_then(|f| f.set_len(bytes)) {
+                Ok(()) => {
+                    println!("created raw disk image {} ({mib} MiB)", path);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: cannot create {path}: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "resize" => {
+            let (Some(path), Some(mib_str)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: rqem img resize <path> <new_size_mib>");
+                return ExitCode::from(2);
+            };
+            let Ok(mib) = mib_str.parse::<u64>() else {
+                eprintln!("error: invalid new_size_mib '{mib_str}'");
+                return ExitCode::from(2);
+            };
+            let p = std::path::Path::new(path);
+            let mut f = match std::fs::OpenOptions::new().read(true).write(true).open(p) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: cannot open {path}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let mut magic = [0u8; 4];
+            use std::io::Read;
+            let n = f.read(&mut magic).unwrap_or(0);
+            if n == 4 && (&magic == b"QFI\xfb" || &magic == b"KDMV") {
+                eprintln!("error: resize is currently supported for raw disk images only");
+                return ExitCode::from(1);
+            }
+            let bytes = match mib.checked_mul(1024 * 1024) {
+                Some(b) => b,
+                None => {
+                    eprintln!("error: new_size_mib overflow");
+                    return ExitCode::from(2);
+                }
+            };
+            match f.set_len(bytes) {
+                Ok(()) => {
+                    println!("resized raw disk image {path} to {mib} MiB");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: resize failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "convert" => {
+            let (Some(src), Some(dst)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: rqem img convert <src> <dst.raw>");
+                return ExitCode::from(2);
+            };
+            let src_path = std::path::Path::new(src);
+            let dev = match rqem_block::open_image_readonly(src_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: cannot open source {src}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let total = dev.size_bytes();
+            let mut out = match std::fs::File::create_new(dst) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: cannot create destination {dst}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            use std::io::Write;
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut off = 0u64;
+            while off < total {
+                let take = ((total - off) as usize).min(buf.len());
+                if let Err(e) = dev.read_at(off, &mut buf[..take]) {
+                    eprintln!("error: read failed at offset {off:#x}: {e}");
+                    let _ = std::fs::remove_file(dst);
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = out.write_all(&buf[..take]) {
+                    eprintln!("error: write failed at offset {off:#x}: {e}");
+                    let _ = std::fs::remove_file(dst);
+                    return ExitCode::from(1);
+                }
+                off += take as u64;
+            }
+            println!(
+                "converted {src} -> {dst} ({total} bytes, {:.2} MiB)",
+                total as f64 / (1024.0 * 1024.0)
+            );
+            ExitCode::SUCCESS
+        }
+        "check" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("usage: rqem img check <path>");
+                return ExitCode::from(2);
+            };
+            let p = std::path::Path::new(path);
+            let dev = match rqem_block::open_image_readonly(p) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("FAILED: cannot open {}: {e}", p.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let total = dev.size_bytes();
+            let mut sector = [0u8; 512];
+            let probes = if total >= 512 {
+                vec![0u64, (total / 2) & !511, total - 512]
+            } else {
+                vec![]
+            };
+            for off in probes {
+                if let Err(e) = dev.read_at(off, &mut sector) {
+                    eprintln!("FAILED: read error at offset {off:#x}: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            println!(
+                "OK: {} ({total} bytes, {:.2} MiB)",
+                p.display(),
+                total as f64 / (1024.0 * 1024.0)
+            );
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage:\n  rqem img info <path>\n  rqem img create <path> <size_mib>\n  rqem img resize <path> <new_size_mib>\n  rqem img convert <src> <dst.raw>\n  rqem img check <path>");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn save_uefi_vars(machine: &rqem_core::Machine, path: Option<&std::path::Path>) {
@@ -331,6 +548,39 @@ fn build_machine(
         }
     }
     machine.register_pio(0xB2, 2, Box::new(ApmPort([0, 0])));
+    // PCI Reset Control Register (0xCF9): intercept before PciHostBridge
+    // (0xCF8..0xCFF) so guest hard resets trigger a clean stop instead of
+    // falling through to `int3` at 0xf05fb in SeaBIOS.
+    struct ResetPort {
+        val: u8,
+        stop: Arc<AtomicBool>,
+    }
+    impl rqem_core::PioDevice for ResetPort {
+        fn pio_read(&mut self, _port: u16, _size: u8, _ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
+            self.val as u64
+        }
+        fn pio_write(
+            &mut self,
+            _port: u16,
+            _size: u8,
+            value: u64,
+            _ctx: &mut rqem_core::BusCtx<'_>,
+        ) {
+            self.val = value as u8;
+            if value & 0x04 != 0 {
+                eprintln!("[rqem] guest requested system reset via 0xCF9");
+                self.stop.store(true, Ordering::Release);
+            }
+        }
+    }
+    machine.register_pio(
+        0xCF9,
+        1,
+        Box::new(ResetPort {
+            val: 0,
+            stop: Arc::clone(stop),
+        }),
+    );
     machine.register_pio(
         0x510,
         12,
@@ -405,6 +655,9 @@ fn build_machine(
     };
     if cfg.net == "user" {
         let (mut slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        gui.net_tx.store(0, Ordering::Relaxed);
+        gui.net_rx.store(0, Ordering::Relaxed);
+        slirp.set_counters(Arc::clone(&gui.net_tx), Arc::clone(&gui.net_rx));
         if !cfg.port_forwards.is_empty() {
             let errs = slirp.set_port_forwards(&cfg.port_forwards);
             for err in errs {
@@ -656,7 +909,7 @@ async fn main() -> ExitCode {
     if argv.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--nographic" | "--help" | "--version" | "-h" | "-V"
+            "--nographic" | "--help" | "--version" | "-h" | "-V" | "img"
         )
     }) {
         // ATTACH_PARENT_PROCESS = 0xFFFF_FFFF
@@ -675,6 +928,9 @@ async fn main() -> ExitCode {
     if matches!(argv.first().map(String::as_str), Some("-h" | "--help")) {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if argv.first().map(String::as_str) == Some("img") {
+        return run_img_cli(&argv[1..]);
     }
     let launcher = should_show_launcher(&argv);
     if !launcher && matches!(argv.first().map(String::as_str), Some(s) if s != "run") {
@@ -706,6 +962,8 @@ async fn main() -> ExitCode {
         ))),
         vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
         ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+        net_tx: Arc::new(AtomicU64::new(0)),
+        net_rx: Arc::new(AtomicU64::new(0)),
     };
 
     if launcher {
@@ -1091,6 +1349,8 @@ mod tests {
             ))),
             vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
             ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+            net_tx: Arc::new(AtomicU64::new(0)),
+            net_rx: Arc::new(AtomicU64::new(0)),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let res = build_machine(&cfg, &gui, &stop);
@@ -1117,6 +1377,8 @@ mod tests {
             ))),
             vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
             ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+            net_tx: Arc::new(AtomicU64::new(0)),
+            net_rx: Arc::new(AtomicU64::new(0)),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let conflict_bios = RunConfig {

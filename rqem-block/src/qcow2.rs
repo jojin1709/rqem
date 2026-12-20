@@ -11,8 +11,8 @@
 //! - Read-only backing files (raw or qcow2, depth-capped to prevent cycles).
 //!
 //! Unsupported features (explicitly rejected on open or access):
-//! - Sub-byte refcounts (`refcount_order < 3` when non-zero), compressed clusters, encrypted images,
-//!   and unknown `incompatible_features`.
+//! - Sub-byte refcounts (`refcount_order < 3` when non-zero), encrypted images,
+//!   writes to compressed clusters, and unknown `incompatible_features`.
 
 use crate::{open_image_with_depth, BlockDevice, BlockError, BlockResult};
 use std::fs::OpenOptions;
@@ -90,6 +90,7 @@ impl Qcow2Header {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClusterRead {
     Host(u64),
+    Compressed(u64),
     Zero,
     Unallocated,
 }
@@ -168,6 +169,50 @@ impl Qcow2Image {
 
     fn file_len_locked(f: &std::fs::File) -> BlockResult<u64> {
         Ok(f.metadata()?.len())
+    }
+
+    fn read_compressed_cluster(&self, l2_entry: u64) -> BlockResult<Vec<u8>> {
+        let cb = self.header.cluster_bits;
+        let x = 62u32.checked_sub(cb.saturating_sub(8)).ok_or_else(|| {
+            BlockError::InvalidMetadata("invalid cluster_bits for compressed cluster".into())
+        })?;
+        let offset_mask = (1u64 << x) - 1;
+        let host_off = l2_entry & offset_mask;
+        let sectors = ((l2_entry >> x) & ((1u64 << (62 - x)) - 1)) + 1;
+        let comp_len = sectors.checked_mul(512).ok_or_else(|| {
+            BlockError::InvalidMetadata("compressed cluster size overflow".into())
+        })?;
+        let file_len = self.file_len()?;
+        let end = host_off.checked_add(comp_len).ok_or_else(|| {
+            BlockError::InvalidMetadata("compressed cluster offset overflow".into())
+        })?;
+        if end > file_len {
+            return Err(BlockError::InvalidMetadata(
+                "compressed cluster extends past EOF".into(),
+            ));
+        }
+        let mut comp = vec![0u8; comp_len as usize];
+        {
+            let mut f = self.file.lock().unwrap();
+            f.seek(SeekFrom::Start(host_off))?;
+            f.read_exact(&mut comp)?;
+        }
+        let cluster_size = self.header.cluster_size() as usize;
+        let mut out = vec![0u8; cluster_size];
+        let mut dec = flate2::read::DeflateDecoder::new(&comp[..]);
+        let mut filled = 0usize;
+        while filled < cluster_size {
+            match dec.read(&mut out[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    return Err(BlockError::InvalidMetadata(format!(
+                        "deflate decompression failed: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn file_len(&self) -> BlockResult<u64> {
@@ -452,9 +497,7 @@ impl Qcow2Image {
             .ok_or_else(|| BlockError::InvalidMetadata("l2 slot overflow".into()))?;
         let l2_entry = self.read_be_u64_at(l2_slot)?;
         if l2_entry & OFLAG_COMPRESSED != 0 {
-            return Err(BlockError::CompressedCluster {
-                guest_offset: guest_off,
-            });
+            return Ok(ClusterRead::Compressed(l2_entry));
         }
         if l2_entry & OFLAG_ZERO != 0 {
             return Ok(ClusterRead::Zero);
@@ -905,6 +948,10 @@ impl BlockDevice for Qcow2Image {
                     f.seek(SeekFrom::Start(host_off + within as u64))?;
                     f.read_exact(&mut buf[done..done + chunk])?;
                 }
+                ClusterRead::Compressed(l2_entry) => {
+                    let cluster = self.read_compressed_cluster(l2_entry)?;
+                    buf[done..done + chunk].copy_from_slice(&cluster[within..within + chunk]);
+                }
             }
             done += chunk;
         }
@@ -1027,6 +1074,38 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn qcow2_reads_deflate_compressed_cluster() {
+        let path = tmp("qcow2_compressed");
+        make_image(&path, 131072);
+        let mut img_bytes = std::fs::read(&path).unwrap();
+        let cs = 65536usize;
+        let comp_off = img_bytes.len();
+        let mut raw_cluster = vec![0u8; cs];
+        raw_cluster[..19].copy_from_slice(b"HELLO_COMPRESSED_OK");
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&raw_cluster).unwrap();
+        let mut compressed = enc.finish().unwrap();
+        let sectors = compressed.len().div_ceil(512);
+        compressed.resize(sectors * 512, 0);
+        img_bytes.extend_from_slice(&compressed);
+
+        // Encode QCOW2 compressed L2 descriptor for cluster 0.
+        let x = 62u32 - (16 - 8); // 54
+        let desc = OFLAG_COMPRESSED
+            | (((sectors as u64 - 1) & ((1u64 << (62 - x)) - 1)) << x)
+            | (comp_off as u64 & ((1u64 << x) - 1));
+        img_bytes[4 * cs..4 * cs + 8].copy_from_slice(&desc.to_be_bytes());
+        std::fs::write(&path, img_bytes).unwrap();
+
+        let img = Qcow2Image::open(&path).unwrap();
+        let mut out = [0u8; 19];
+        img.read_at(0, &mut out).unwrap();
+        assert_eq!(&out, b"HELLO_COMPRESSED_OK");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

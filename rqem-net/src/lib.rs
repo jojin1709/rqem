@@ -16,13 +16,13 @@
 //! (or first UDP datagram) to a non-local destination we add the remote
 //! IP as a secondary interface address, bind a smoltcp socket to that
 //! (IP, port), re-feed the original frame, and bridge the socket to a
-//! host `std::net` stream/socket. Secondary addresses are not removed
-//! in v0.1 (bounded by distinct remote IPs; documented leak).
+//! host `std::net` stream/socket. Unused secondary addresses are reaped once
+//! no active TCP or UDP session references them.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -63,17 +63,33 @@ pub struct SlirpHandle {
     pub to_stack: FrameQueue,
     /// Stack replies -> guest RX.
     pub from_stack: FrameQueue,
+    /// Total bytes transmitted by the guest.
+    pub tx_bytes: Arc<AtomicU64>,
+    /// Total bytes delivered to the guest.
+    pub rx_bytes: Arc<AtomicU64>,
 }
 
 impl SlirpHandle {
     pub fn guest_transmit(&self, frame: Vec<u8>) {
+        let len = frame.len() as u64;
         let mut q = self.to_stack.lock().unwrap();
         if q.len() < MAX_FRAME_QUEUE {
             q.push_back(frame);
+            self.tx_bytes.fetch_add(len, Ordering::Relaxed);
         }
     }
     pub fn guest_receive(&self) -> Option<Vec<u8>> {
-        self.from_stack.lock().unwrap().pop_front()
+        let frame = self.from_stack.lock().unwrap().pop_front()?;
+        self.rx_bytes
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        Some(frame)
+    }
+    /// Returns `(tx_bytes, rx_bytes)` transferred since start.
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.tx_bytes.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -162,29 +178,51 @@ struct UdpSession {
 
 // --- SLIRP ------------------------------------------------------------------
 
-/// TCP port forwarding rule: host `127.0.0.1:host_port` -> guest `10.0.2.15:guest_port`.
+/// Protocol for a SLIRP port forwarding rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForwardProto {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+/// Port forwarding rule: host `127.0.0.1:host_port` -> guest `10.0.2.15:guest_port`.
+/// Accepts `"2222:22"` (TCP default), `"tcp:2222:22"`, or `"udp:5353:53"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortForwardRule {
+    pub proto: ForwardProto,
     pub host_port: u16,
     pub guest_port: u16,
 }
 
 impl PortForwardRule {
     pub fn parse(s: &str) -> Option<Self> {
-        let (h, g) = s.trim().split_once(':')?;
+        let t = s.trim();
+        let (proto, rest) = if let Some(r) = t.strip_prefix("tcp:") {
+            (ForwardProto::Tcp, r)
+        } else if let Some(r) = t.strip_prefix("udp:") {
+            (ForwardProto::Udp, r)
+        } else {
+            (ForwardProto::Tcp, t)
+        };
+        let (h, g) = rest.split_once(':')?;
         let host_port: u16 = h.trim().parse().ok()?;
         let guest_port: u16 = g.trim().parse().ok()?;
         if host_port == 0 || guest_port == 0 {
             return None;
         }
         Some(Self {
+            proto,
             host_port,
             guest_port,
         })
     }
 
     pub fn format_pair(self) -> String {
-        format!("{}:{}", self.host_port, self.guest_port)
+        match self.proto {
+            ForwardProto::Tcp => format!("{}:{}", self.host_port, self.guest_port),
+            ForwardProto::Udp => format!("udp:{}:{}", self.host_port, self.guest_port),
+        }
     }
 }
 
@@ -197,6 +235,13 @@ struct ForwardSession {
     handle: SocketHandle,
     stream: TcpStream,
     pending_to_guest: Vec<u8>,
+}
+
+struct UdpForward {
+    rule: PortForwardRule,
+    host: UdpSocket,
+    handle: SocketHandle,
+    last_peer: Option<SocketAddr>,
 }
 
 const MAX_FORWARD_SESSIONS: usize = 32;
@@ -213,6 +258,7 @@ pub struct Slirp {
     udp_sessions: Vec<UdpSession>,
     forward_listeners: Vec<ForwardListener>,
     forward_sessions: Vec<ForwardSession>,
+    udp_forwards: Vec<UdpForward>,
     next_ephemeral_port: u16,
     secondary_ips: Vec<Ipv4Address>,
     guest_mac: EthernetAddress,
@@ -226,6 +272,8 @@ impl Slirp {
         let handle = SlirpHandle {
             to_stack: Arc::clone(&to_stack),
             from_stack: Arc::clone(&from_stack),
+            tx_bytes: Arc::new(AtomicU64::new(0)),
+            rx_bytes: Arc::new(AtomicU64::new(0)),
         };
         let mut dev = ChanDev {
             inbox: to_stack,
@@ -280,6 +328,7 @@ impl Slirp {
                 udp_sessions: Vec::new(),
                 forward_listeners: Vec::new(),
                 forward_sessions: Vec::new(),
+                udp_forwards: Vec::new(),
                 next_ephemeral_port: 49152,
                 secondary_ips: Vec::new(),
                 guest_mac: EthernetAddress::from_bytes(&guest_mac),
@@ -287,6 +336,12 @@ impl Slirp {
             },
             ret_handle,
         )
+    }
+
+    /// Replace the shared TX/RX byte counters (used to feed live GUI stats).
+    pub fn set_counters(&mut self, tx: Arc<AtomicU64>, rx: Arc<AtomicU64>) {
+        self.handle.tx_bytes = tx;
+        self.handle.rx_bytes = rx;
     }
 
     /// Spawn the poller thread; returns immediately with a device handle.
@@ -316,20 +371,64 @@ impl Slirp {
         SmolInstant::from_millis(self.started.elapsed().as_millis() as i64)
     }
 
-    /// Bind host TCP listeners (`127.0.0.1:host_port`) that forward into
+    /// Bind host TCP/UDP listeners (`127.0.0.1:host_port`) that forward into
     /// guest `10.0.2.15:guest_port`. Bind errors are returned as warnings
     /// without failing valid rules.
     pub fn set_port_forwards(&mut self, rules: &[PortForwardRule]) -> Vec<String> {
         self.forward_listeners.clear();
+        for uf in self.udp_forwards.drain(..) {
+            self.sockets.remove(uf.handle);
+        }
         let mut errs = Vec::new();
         for &rule in rules {
-            match TcpListener::bind(("127.0.0.1", rule.host_port)) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    self.forward_listeners
-                        .push(ForwardListener { rule, listener });
-                }
-                Err(e) => errs.push(format!("port {}: {e}", rule.host_port)),
+            match rule.proto {
+                ForwardProto::Tcp => match TcpListener::bind(("127.0.0.1", rule.host_port)) {
+                    Ok(listener) => {
+                        let _ = listener.set_nonblocking(true);
+                        self.forward_listeners
+                            .push(ForwardListener { rule, listener });
+                    }
+                    Err(e) => errs.push(format!("tcp port {}: {e}", rule.host_port)),
+                },
+                ForwardProto::Udp => match UdpSocket::bind(("127.0.0.1", rule.host_port)) {
+                    Ok(host) => {
+                        let _ = host.set_nonblocking(true);
+                        let local_port = self.next_ephemeral_port;
+                        self.next_ephemeral_port = if self.next_ephemeral_port >= 65000 {
+                            49152
+                        } else {
+                            self.next_ephemeral_port + 1
+                        };
+                        let mut sock = udp::Socket::new(
+                            udp::PacketBuffer::new(
+                                vec![udp::PacketMetadata::EMPTY; 16],
+                                vec![0; 4096],
+                            ),
+                            udp::PacketBuffer::new(
+                                vec![udp::PacketMetadata::EMPTY; 16],
+                                vec![0; 4096],
+                            ),
+                        );
+                        if sock
+                            .bind(IpListenEndpoint {
+                                addr: Some(gateway_ip().into()),
+                                port: local_port,
+                            })
+                            .is_ok()
+                        {
+                            let handle = self.sockets.add(sock);
+                            self.udp_forwards.push(UdpForward {
+                                rule,
+                                host,
+                                handle,
+                                last_peer: None,
+                            });
+                        } else {
+                            errs.push(format!("udp port {}: smoltcp bind failed", rule.host_port));
+                        }
+                    }
+                    Err(e) => errs.push(format!("udp port {}: {e}", rule.host_port)),
+                },
             }
         }
         errs
@@ -343,8 +442,33 @@ impl Slirp {
         self.accept_port_forwards();
         self.bridge_sessions();
         self.bridge_forward_sessions();
+        self.bridge_udp_forwards();
         let now = self.now();
         self.iface.poll(now, &mut self.dev, &mut self.sockets);
+    }
+
+    fn bridge_udp_forwards(&mut self) {
+        let mut buf = [0u8; 2048];
+        for uf in &mut self.udp_forwards {
+            let sock = self.sockets.get_mut::<udp::Socket>(uf.handle);
+            // Host -> guest
+            while let Ok((n, peer)) = uf.host.recv_from(&mut buf) {
+                uf.last_peer = Some(peer);
+                let _ = sock.send_slice(
+                    &buf[..n],
+                    IpEndpoint {
+                        addr: guest_ip().into(),
+                        port: uf.rule.guest_port,
+                    },
+                );
+            }
+            // Guest -> host
+            while let Ok((n, _src)) = sock.recv_slice(&mut buf) {
+                if let Some(peer) = uf.last_peer {
+                    let _ = uf.host.send_to(&buf[..n], peer);
+                }
+            }
+        }
     }
 
     fn accept_port_forwards(&mut self) {
@@ -722,6 +846,30 @@ impl Slirp {
                 }
             }
         }
+        self.reap_unused_secondary_ips();
+    }
+
+    fn reap_unused_secondary_ips(&mut self) {
+        if self.secondary_ips.is_empty() {
+            return;
+        }
+        let mut stale = Vec::new();
+        self.secondary_ips.retain(|&ip| {
+            let in_use = self.tcp_sessions.iter().any(|s| s.remote_ip == ip)
+                || self.udp_sessions.iter().any(|s| s.remote_ip == ip);
+            if !in_use {
+                stale.push(ip);
+            }
+            in_use
+        });
+        if !stale.is_empty() {
+            self.iface.update_ip_addrs(|addrs| {
+                addrs.retain(|cidr| {
+                    let addr = cidr.address();
+                    !stale.iter().any(|s| addr == (*s).into())
+                });
+            });
+        }
     }
 
     fn serve_dhcp(&mut self) {
@@ -954,11 +1102,47 @@ mod tests {
     #[test]
     fn port_forward_rule_parse_and_format() {
         let r = PortForwardRule::parse("2222:22").unwrap();
+        assert_eq!(r.proto, ForwardProto::Tcp);
         assert_eq!(r.host_port, 2222);
         assert_eq!(r.guest_port, 22);
         assert_eq!(r.format_pair(), "2222:22");
+        let u = PortForwardRule::parse("udp:5353:53").unwrap();
+        assert_eq!(u.proto, ForwardProto::Udp);
+        assert_eq!(u.format_pair(), "udp:5353:53");
         assert!(PortForwardRule::parse("0:22").is_none());
         assert!(PortForwardRule::parse("bad").is_none());
+    }
+
+    #[test]
+    fn udp_port_forward_binds_cleanly() {
+        let (mut slirp, _handle) = Slirp::new(DEFAULT_GUEST_MAC);
+        let rule = PortForwardRule::parse("udp:49876:53").unwrap();
+        let errs = slirp.set_port_forwards(&[rule]);
+        assert!(errs.is_empty(), "unexpected bind errors: {errs:?}");
+        assert_eq!(slirp.udp_forwards.len(), 1);
+        slirp.set_port_forwards(&[]);
+        assert!(slirp.udp_forwards.is_empty());
+    }
+
+    #[test]
+    fn secondary_ips_are_reaped_when_unused() {
+        let (mut slirp, _handle) = Slirp::new(DEFAULT_GUEST_MAC);
+        let remote = Ipv4Address::new(93, 184, 216, 34);
+        slirp.ensure_secondary_ip(remote);
+        assert_eq!(slirp.secondary_ips.len(), 1);
+        slirp.reap_unused_secondary_ips();
+        assert!(slirp.secondary_ips.is_empty());
+    }
+
+    #[test]
+    fn slirp_handle_tracks_tx_rx_bytes() {
+        let (_slirp, handle) = Slirp::new(DEFAULT_GUEST_MAC);
+        assert_eq!(handle.stats(), (0, 0));
+        handle.guest_transmit(vec![1, 2, 3, 4]);
+        assert_eq!(handle.stats(), (4, 0));
+        handle.from_stack.lock().unwrap().push_back(vec![5, 6, 7]);
+        assert_eq!(handle.guest_receive().unwrap().len(), 3);
+        assert_eq!(handle.stats(), (4, 3));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Supports reading and writing single-file sparse VMDK images (`KDMV` magic),
 //! including two-level Grain Directory / Grain Table lookup and on-write grain
-//! allocation. Multi-extent text-descriptor VMDKs return a clear error.
+//! allocation, plus split multi-extent text-descriptor VMDKs (`SPARSE` / `FLAT`).
 //!
 //! Copyright (C) 2026 Jojin John — Licensed under GPL-2.0-or-later (see LICENSE).
 
@@ -321,6 +321,157 @@ impl BlockDevice for VmdkImage {
     }
 }
 
+struct VmdkExtent {
+    start_byte: u64,
+    len_bytes: u64,
+    dev: Box<dyn BlockDevice>,
+}
+
+/// Multi-extent VMware text-descriptor VMDK (`# Disk DescriptorFile`).
+/// Supports `RW <sectors> SPARSE "<file>"` and `RW <sectors> FLAT "<file>" [offset]`.
+pub struct VmdkDescriptorImage {
+    extents: Vec<VmdkExtent>,
+    total_bytes: u64,
+}
+
+impl VmdkDescriptorImage {
+    pub fn open(path: &Path, writable: bool) -> BlockResult<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut extents = Vec::new();
+        let mut cursor = 0u64;
+
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with("RW ") && !line.starts_with("RDONLY ") {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let ext_rw = parts[0] == "RW" && writable;
+            let sectors: u64 = parts[1].parse().map_err(|_| {
+                BlockError::InvalidMetadata(format!("invalid vmdk extent sectors: {}", parts[1]))
+            })?;
+            let kind = parts[2];
+            let Some(qstart) = line.find('"') else {
+                return Err(BlockError::InvalidMetadata(
+                    "vmdk extent missing quoted filename".into(),
+                ));
+            };
+            let rest = &line[qstart + 1..];
+            let Some(qend) = rest.find('"') else {
+                return Err(BlockError::InvalidMetadata(
+                    "vmdk extent unterminated filename quote".into(),
+                ));
+            };
+            let fname = &rest[..qend];
+            // Reject absolute paths or parent-directory traversal from untrusted descriptors.
+            if fname.is_empty()
+                || fname.contains("..")
+                || Path::new(fname).is_absolute()
+                || fname.contains('/')
+                || fname.contains('\\')
+            {
+                return Err(BlockError::InvalidMetadata(format!(
+                    "unsafe vmdk extent filename '{fname}'"
+                )));
+            }
+            let ext_path = base_dir.join(fname);
+            let len_bytes = sectors
+                .checked_mul(SECTOR_SIZE)
+                .ok_or_else(|| BlockError::InvalidMetadata("vmdk extent size overflow".into()))?;
+            let dev: Box<dyn BlockDevice> = match kind {
+                "SPARSE" => Box::new(VmdkImage::open(&ext_path, ext_rw)?),
+                "FLAT" => {
+                    if ext_rw {
+                        Box::new(crate::RawImage::open(&ext_path)?)
+                    } else {
+                        Box::new(crate::RawImage::open_readonly(&ext_path)?)
+                    }
+                }
+                _ => {
+                    return Err(BlockError::UnsupportedFeature(
+                        "vmdk extent type (only SPARSE and FLAT supported)",
+                    ));
+                }
+            };
+            extents.push(VmdkExtent {
+                start_byte: cursor,
+                len_bytes,
+                dev,
+            });
+            cursor = cursor
+                .checked_add(len_bytes)
+                .ok_or_else(|| BlockError::InvalidMetadata("vmdk total size overflow".into()))?;
+        }
+
+        if extents.is_empty() {
+            return Err(BlockError::InvalidMetadata(
+                "vmdk descriptor contains no extents".into(),
+            ));
+        }
+
+        Ok(Self {
+            extents,
+            total_bytes: cursor,
+        })
+    }
+}
+
+impl BlockDevice for VmdkDescriptorImage {
+    fn size_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> BlockResult<()> {
+        self.check_range(offset, buf.len())?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let cur = offset + done as u64;
+            let ext = self
+                .extents
+                .iter()
+                .find(|e| cur >= e.start_byte && cur < e.start_byte + e.len_bytes)
+                .ok_or_else(|| BlockError::InvalidMetadata("vmdk extent lookup failed".into()))?;
+            let within = cur - ext.start_byte;
+            let take = ((ext.len_bytes - within) as usize).min(buf.len() - done);
+            ext.dev.read_at(within, &mut buf[done..done + take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> BlockResult<()> {
+        self.check_range(offset, buf.len())?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let cur = offset + done as u64;
+            let ext = self
+                .extents
+                .iter_mut()
+                .find(|e| cur >= e.start_byte && cur < e.start_byte + e.len_bytes)
+                .ok_or_else(|| BlockError::InvalidMetadata("vmdk extent lookup failed".into()))?;
+            let within = cur - ext.start_byte;
+            let take = ((ext.len_bytes - within) as usize).min(buf.len() - done);
+            ext.dev.write_at(within, &buf[done..done + take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> BlockResult<()> {
+        for ext in &mut self.extents {
+            ext.dev.flush()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +498,42 @@ mod tests {
         img[56..64].copy_from_slice(&gd_sector.to_le_bytes());
         img[64..72].copy_from_slice(&2u64.to_le_bytes()); // overhead
         std::fs::write(path, img).unwrap();
+    }
+
+    #[test]
+    fn vmdk_descriptor_multi_extent_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rqem_vmdk_desc_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e1 = dir.join("ext1.vmdk");
+        let e2 = dir.join("ext2.vmdk");
+        make_sparse_vmdk(&e1, 16, 8); // 8 KiB
+        make_sparse_vmdk(&e2, 16, 8); // 8 KiB
+        let desc = dir.join("disk.vmdk");
+        std::fs::write(
+            &desc,
+            "# Disk DescriptorFile\nversion=1\n# Extent description\nRW 16 SPARSE \"ext1.vmdk\"\nRW 16 SPARSE \"ext2.vmdk\"\n",
+        )
+        .unwrap();
+
+        {
+            let mut img = VmdkDescriptorImage::open(&desc, true).unwrap();
+            assert_eq!(img.size_bytes(), 16384);
+            // Cross the 8 KiB boundary between ext1 and ext2.
+            let payload: Vec<u8> = (0..128).map(|i| (i * 7) as u8).collect();
+            img.write_at(8192 - 64, &payload).unwrap();
+            img.flush().unwrap();
+        }
+        let img = VmdkDescriptorImage::open(&desc, false).unwrap();
+        let mut out = vec![0u8; 128];
+        img.read_at(8192 - 64, &mut out).unwrap();
+        assert_eq!(out, (0..128).map(|i| (i * 7) as u8).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

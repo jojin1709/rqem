@@ -26,6 +26,18 @@ pub struct GuiResources {
     pub framebuffer: Arc<RwLock<Framebuffer>>,
     pub vga: SharedVgaState,
     pub ps2: Ps2Handle,
+    pub net_tx: Arc<std::sync::atomic::AtomicU64>,
+    pub net_rx: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn format_bytes(b: u64) -> String {
+    if b >= 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
 }
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -196,6 +208,82 @@ fn badge_from_str(s: &str) -> &'static str {
         "EFI" => "EFI",
         "ISO" => "ISO",
         _ => "VM",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OsPreset {
+    name: &'static str,
+    badge: &'static str,
+    memory_mib: u64,
+    uefi: bool,
+}
+
+fn detect_os_preset(filename: &str) -> OsPreset {
+    let f = filename.to_ascii_lowercase();
+    if f.contains("kali") {
+        OsPreset {
+            name: "Kali Linux",
+            badge: "LNX",
+            memory_mib: 2048,
+            uefi: false,
+        }
+    } else if f.contains("ubuntu") {
+        OsPreset {
+            name: "Ubuntu Linux",
+            badge: "LNX",
+            memory_mib: 2048,
+            uefi: true,
+        }
+    } else if f.contains("debian") {
+        OsPreset {
+            name: "Debian Linux",
+            badge: "LNX",
+            memory_mib: 2048,
+            uefi: false,
+        }
+    } else if f.contains("arch") {
+        OsPreset {
+            name: "Arch Linux",
+            badge: "LNX",
+            memory_mib: 2048,
+            uefi: true,
+        }
+    } else if f.contains("alpine") {
+        OsPreset {
+            name: "Alpine Linux",
+            badge: "LNX",
+            memory_mib: 512,
+            uefi: false,
+        }
+    } else if f.contains("fedora") {
+        OsPreset {
+            name: "Fedora Linux",
+            badge: "LNX",
+            memory_mib: 2048,
+            uefi: true,
+        }
+    } else if f.contains("win11") || f.contains("windows-11") || f.contains("windows11") {
+        OsPreset {
+            name: "Windows 11",
+            badge: "WIN",
+            memory_mib: 4096,
+            uefi: true,
+        }
+    } else if f.contains("win") {
+        OsPreset {
+            name: "Windows",
+            badge: "WIN",
+            memory_mib: 4096,
+            uefi: true,
+        }
+    } else {
+        OsPreset {
+            name: "Custom VM",
+            badge: "VM",
+            memory_mib: 1024,
+            uefi: false,
+        }
     }
 }
 
@@ -429,6 +517,8 @@ struct RqemApp {
     new_snap_name: String,
     snap_feedback: Option<String>,
     show_about: bool,
+    show_new_vm: bool,
+    new_vm_draft: VmProfile,
     vm_search: String,
     update_status: UpdateStatus,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
@@ -478,6 +568,23 @@ impl RqemApp {
                 new_snap_name: String::new(),
                 snap_feedback: None,
                 show_about: false,
+                show_new_vm: false,
+                new_vm_draft: VmProfile {
+                    name: "New VM".to_string(),
+                    badge: "VM",
+                    description: String::new(),
+                    disk: None,
+                    cdrom: None,
+                    memory_mib: 1024,
+                    cpu_cap_pct: 100,
+                    net: true,
+                    audio: true,
+                    accel: "auto".to_string(),
+                    uefi: false,
+                    uefi_vars: None,
+                    verbose: false,
+                    port_forwards: Vec::new(),
+                },
                 vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
                 update_rx: None,
@@ -536,6 +643,23 @@ impl RqemApp {
                 new_snap_name: String::new(),
                 snap_feedback: None,
                 show_about: false,
+                show_new_vm: false,
+                new_vm_draft: VmProfile {
+                    name: "New VM".to_string(),
+                    badge: "VM",
+                    description: String::new(),
+                    disk: None,
+                    cdrom: None,
+                    memory_mib: 1024,
+                    cpu_cap_pct: 100,
+                    net: true,
+                    audio: true,
+                    accel: "auto".to_string(),
+                    uefi: false,
+                    uefi_vars: None,
+                    verbose: false,
+                    port_forwards: Vec::new(),
+                },
                 vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
                 update_rx: None,
@@ -902,7 +1026,7 @@ impl eframe::App for RqemApp {
                         .clicked()
                     {
                         let idx = self.profiles.len() + 1;
-                        self.profiles.push(VmProfile {
+                        self.new_vm_draft = VmProfile {
                             name: format!("VM {idx}"),
                             badge: "VM",
                             description: String::new(),
@@ -917,9 +1041,10 @@ impl eframe::App for RqemApp {
                             uefi_vars: None,
                             verbose: false,
                             port_forwards: Vec::new(),
-                        });
-                        self.selected = self.profiles.len() - 1;
-                        self.persist_profiles();
+                        };
+                        self.show_new_vm = true;
+                        self.show_settings = false;
+                        self.show_about = false;
                     }
                     if ui
                         .add_enabled(
@@ -967,6 +1092,27 @@ impl eframe::App for RqemApp {
                     {
                         self.stop_running_vm();
                     }
+
+                    ui.separator();
+
+                    if ui
+                        .add_enabled(
+                            self.power == PowerState::Running,
+                            egui::Button::new("Ctrl+Alt+Del").rounding(Rounding::same(6.0)),
+                        )
+                        .clicked()
+                    {
+                        // PS/2 Set 2 make + break for LCtrl (0x14), LAlt (0x11), Del (0xE0 0x71).
+                        inject_key_set2(&self.res.ps2, &[0x14, 0x11, 0xE0, 0x71]);
+                        inject_key_set2(&self.res.ps2, &[0xE0, 0xF0, 0x71, 0xF0, 0x11, 0xF0, 0x14]);
+                    }
+                    if ui
+                        .add(egui::Button::new("Fullscreen").rounding(Rounding::same(6.0)))
+                        .clicked()
+                    {
+                        let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+                    }
                 });
             });
 
@@ -981,13 +1127,20 @@ impl eframe::App for RqemApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let state_str = if self.power == PowerState::Running {
-                        "Running"
+                    let status_text = if self.power == PowerState::Running {
+                        let tx = self.res.net_tx.load(Ordering::Relaxed);
+                        let rx = self.res.net_rx.load(Ordering::Relaxed);
+                        format!(
+                            "Running  ·  Hypervisor: {}  ·  Net TX {} / RX {}",
+                            self.accel_label,
+                            format_bytes(tx),
+                            format_bytes(rx),
+                        )
                     } else {
-                        "Ready"
+                        format!("Ready  ·  Hypervisor: {}", self.accel_label)
                     };
                     ui.label(
-                        RichText::new(format!("{state_str}  ·  Hypervisor: {}", self.accel_label))
+                        RichText::new(status_text)
                             .size(12.0)
                             .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
                     );
@@ -1940,18 +2093,22 @@ impl eframe::App for RqemApp {
                                                 ui.add_space(10.0);
                                                 ui.separator();
                                                 ui.add_space(6.0);
-                                                ui.label(RichText::new("Port Forwarding (Host TCP -> Guest)").strong().size(13.0));
+                                                ui.label(RichText::new("Port Forwarding (TCP / UDP -> Guest)").strong().size(13.0));
                                                 ui.add_space(4.0);
                                                 ui.add_enabled_ui(!locked, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.add(
                                                             egui::TextEdit::singleline(&mut self.new_fwd_input)
-                                                                .hint_text("e.g. 2222:22")
-                                                                .desired_width(140.0),
+                                                                .hint_text("2222:22 or udp:5353:53")
+                                                                .desired_width(170.0),
                                                         );
                                                         if ui.button("Add Rule").clicked() {
                                                             let rule = self.new_fwd_input.trim().to_string();
-                                                            if let Some((h, g)) = rule.split_once(':') {
+                                                            let rest = rule
+                                                                .strip_prefix("tcp:")
+                                                                .or_else(|| rule.strip_prefix("udp:"))
+                                                                .unwrap_or(&rule);
+                                                            if let Some((h, g)) = rest.split_once(':') {
                                                                 if h.trim().parse::<u16>().is_ok_and(|x| x > 0)
                                                                     && g.trim().parse::<u16>().is_ok_and(|x| x > 0)
                                                                     && !p.port_forwards.contains(&rule)
@@ -2152,6 +2309,141 @@ impl eframe::App for RqemApp {
             } else if cancel_changes || !open {
                 self.settings_draft = None;
                 self.show_settings = false;
+            }
+        }
+
+        // Guided New VM Setup Wizard
+        if self.show_new_vm {
+            let mut open = self.show_new_vm;
+            let mut create_clicked = false;
+            let mut cancel_clicked = false;
+            egui::Window::new("Create New Virtual Machine")
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(480.0, 320.0))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Pick an ISO or disk image to auto-detect OS defaults.")
+                            .size(11.5)
+                            .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                    );
+                    ui.add_space(8.0);
+                    let d = &mut self.new_vm_draft;
+                    egui::Grid::new("new_vm_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("VM Name");
+                            ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(260.0));
+                            ui.end_row();
+
+                            ui.label("Boot Disk");
+                            ui.horizontal(|ui| {
+                                ui.label(basename(&d.disk, "None"));
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new()
+                                        .add_filter(
+                                            "Disk images",
+                                            &[
+                                                "qcow2", "qcow", "vdi", "vmdk", "vhd", "vhdx",
+                                                "img", "raw",
+                                            ],
+                                        )
+                                        .pick_file()
+                                    {
+                                        if let Some(fname) = f.file_name().and_then(|n| n.to_str())
+                                        {
+                                            let preset = detect_os_preset(fname);
+                                            if preset.name != "Custom VM" {
+                                                d.name = preset.name.to_string();
+                                                d.badge = preset.badge;
+                                                d.memory_mib = preset.memory_mib;
+                                                d.uefi = preset.uefi;
+                                            }
+                                        }
+                                        d.disk = Some(f);
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("ISO Image");
+                            ui.horizontal(|ui| {
+                                ui.label(basename(&d.cdrom, "None"));
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new()
+                                        .add_filter("ISO images", &["iso"])
+                                        .pick_file()
+                                    {
+                                        if let Some(fname) = f.file_name().and_then(|n| n.to_str())
+                                        {
+                                            let preset = detect_os_preset(fname);
+                                            if preset.name != "Custom VM" {
+                                                d.name = preset.name.to_string();
+                                                d.badge = preset.badge;
+                                                d.memory_mib = preset.memory_mib;
+                                                d.uefi = preset.uefi;
+                                            }
+                                        }
+                                        d.cdrom = Some(f);
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Memory");
+                            ui.horizontal(|ui| {
+                                for mb in [512u64, 1024, 2048, 4096] {
+                                    ui.selectable_value(&mut d.memory_mib, mb, format!("{mb} MB"));
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Firmware");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut d.uefi, false, "SeaBIOS");
+                                ui.selectable_value(&mut d.uefi, true, "UEFI (EDK II)");
+                            });
+                            ui.end_row();
+
+                            ui.label("Devices");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut d.net, "VirtIO-Net");
+                                ui.checkbox(&mut d.audio, "AC97 Audio");
+                            });
+                            ui.end_row();
+                        });
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Create VM").color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(0x1F, 0x88, 0x3D)),
+                            )
+                            .clicked()
+                        {
+                            create_clicked = true;
+                        }
+                    });
+                });
+            if create_clicked {
+                let mut vm = self.new_vm_draft.clone();
+                if vm.name.trim().is_empty() {
+                    vm.name = format!("VM {}", self.profiles.len() + 1);
+                }
+                self.profiles.push(vm);
+                self.selected = self.profiles.len() - 1;
+                self.persist_profiles();
+                self.show_new_vm = false;
+            } else if cancel_clicked || !open {
+                self.show_new_vm = false;
             }
         }
 
@@ -2382,6 +2674,22 @@ mod tests {
         assert_eq!(cfg.uefi_vars, Some(PathBuf::from("vars.fd")));
         assert!(cfg.verbose);
         assert_eq!(cfg.disk, Some(PathBuf::from("a.qcow2")));
+    }
+
+    #[test]
+    fn os_preset_auto_detection() {
+        let kali = detect_os_preset("kali-linux-2026.3-virtualbox-amd64.vdi");
+        assert_eq!(kali.name, "Kali Linux");
+        assert_eq!(kali.badge, "LNX");
+        let ubuntu = detect_os_preset("ubuntu-24.04-desktop-amd64.iso");
+        assert_eq!(ubuntu.name, "Ubuntu Linux");
+        assert!(ubuntu.uefi);
+        let win = detect_os_preset("Win11_24H2_English_x64.iso");
+        assert_eq!(win.name, "Windows 11");
+        assert_eq!(win.memory_mib, 4096);
+        assert!(win.uefi);
+        let custom = detect_os_preset("my-disk.raw");
+        assert_eq!(custom.name, "Custom VM");
     }
 
     #[test]

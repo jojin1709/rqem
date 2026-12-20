@@ -2,6 +2,24 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.14.0] - 2026-12-20
+
+### Added
+- **Compressed QCOW2 & Split VMDK (`rqem-block`):** Added pure-Rust `flate2` (`miniz_oxide`) DEFLATE decompression for compressed QCOW2 clusters (`OFLAG_COMPRESSED`) and `VmdkDescriptorImage` for multi-extent text-descriptor VMware VMDKs (`SPARSE` / `FLAT`).
+- **Disk Management CLI (`rqem img`):** `info`, `create`, `resize`, `convert` (any supported format → raw), and `check`.
+- **Guided `Create New Virtual Machine` Wizard (`rqem-ui`):** Auto-detects Kali, Ubuntu, Debian, Arch, Alpine, Fedora, Windows 11, and Windows from `.iso`/disk filenames and pre-fills RAM, badge, and SeaBIOS/UEFI firmware.
+- **Running VM Toolbar Controls (`rqem-ui`):** `Ctrl+Alt+Del` (PS/2 Set-2 injection) and `Fullscreen` toggle.
+- **Live SLIRP Networking (`rqem-net` & `rqem-ui`):** TCP & UDP port forwarding (`2222:22`, `tcp:2222:22`, `udp:5353:53`), lock-free live `Net TX / RX` status bar stats, and automatic reaping of unused secondary IPs (removes the 64-IP cap leak).
+- **CPU Execution Cap & Port Forwarding CLI:** `--cpu-cap <1..100>` and `--hostfwd <host:guest>`.
+- **Byte-MMIO TCG Opcodes (`rqem-tcg`):** Added `0x88`, `0x8A`, and `0xC6 /0` for 8-bit MMIO interpreter fallback.
+- **Clean `0xCF9` PCI Reset Handling & Crash Log Hook:** Guest resets stop cleanly instead of hitting `int3` at `rip=0xf05fb`; panics log to `%APPDATA%\RQEM\crash.log` and vCPU panics are isolated with `catch_unwind`.
+
+### Fixed
+- **SeaBIOS PCI MMIO window (`0xF000_0000..0xFEC0_0000`):** SeaBIOS now detects and boots VirtIO-Blk `00:05.0` in modern VirtIO 1.0 mode.
+- **SeaBIOS APM/SMI handshake (`0xB2`/`0xB3`):** Unblocked `smm_setup()` so SeaBIOS reaches the VGA text-mode console cleanly.
+- **ACPI DSDT `_S5_` AML package:** Fixed SeaBIOS `parse_termlist: overrun: 37/36`.
+- **VGA MMIO slice-copy bounds hardening** (`VgaFbBar`, `VgaLegacyWindow`) and **removed Tokio `block_on`** from the GUI launcher thread.
+
 ## [0.13.0] - 2026-12-20
 
 ### Added

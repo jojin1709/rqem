@@ -94,9 +94,20 @@ fn build_facs() -> Vec<u8> {
 }
 
 fn build_dsdt() -> Vec<u8> {
-    // Minimal 36-byte DSDT header (no AML methods needed for basic ACPI OS discovery).
-    let mut b = vec![0u8; 36];
-    write_sdt_header(&mut b, b"DSDT", 36, 2);
+    // Minimal ACPI 2.0+ DSDT with a valid AML `_S5_` shutdown package:
+    // Name(_S5_, Package(4){ 5, 5, 0, 0 }) — eliminates SeaBIOS's
+    // "parse_termlist: overrun: 37/36" warning on an empty DSDT.
+    const AML_S5: [u8; 14] = [
+        0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
+        0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
+        0x0A, 0x05, // BytePrefix 5 (SLP_TYPa)
+        0x0A, 0x05, // BytePrefix 5 (SLP_TYPb)
+        0x00, 0x00, // Reserved ZeroOp, ZeroOp
+    ];
+    let len = 36 + AML_S5.len();
+    let mut b = vec![0u8; len];
+    write_sdt_header(&mut b, b"DSDT", len as u32, 2);
+    b[36..].copy_from_slice(&AML_S5);
     b[9] = acpi_checksum(&b);
     b
 }

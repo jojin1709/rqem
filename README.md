@@ -39,12 +39,10 @@
 
 - **100% Pure-Rust, 8-Crate Workspace** — Builds with a stock Windows Rust toolchain (`cargo build`). No C compiler, Meson, MSYS2, GLib, or Pixman.
 - **Native Windows Acceleration** — Windows Hypervisor Platform (`WHPX`) for near-native guest execution, direct GPA mapping for the 16 MiB Bochs VGA framebuffer, and a portable TCG-style IR interpreter fallback (`--accel tcg`).
-- **eframe/egui VM Launcher** — Double-click `rqem.exe` (release builds are GUI-subsystem: *no console window*). Starts with a clean `Default VM`, supports `+ New VM` / `Remove Selected VM`, disk/ISO file pickers & drag-and-drop, centered **Settings** & **About** modals, and a non-blocking **GitHub Releases** update checker.
-- **SeaBIOS + EDK II UEFI & Standard VGA** — Legacy SeaBIOS boot plus EDK II UEFI (`--uefi`, `--uefi-code`, optional writable `--uefi-vars` NVRAM), Bochs/QEMU standard VGA (80×25 text mode and VBE linear framebuffer), and PS/2 keyboard/mouse input.
-- **ACPI 2.0+ & Functional 82093AA IOAPIC** — Pure-Rust `RSDP`, `RSDT`, `XSDT`, `FADT`, `FACS`, `DSDT`, `MADT`, and `SPCR` tables exposed via `FwCfg` and reserved RAM, plus functional IOAPIC redirection/masking/EOI and a bounded MSI vector queue.
-- **Direct Linux Boot** — `--kernel bzImage` (`--initrd`, `--append`) using the Linux x86 boot protocol (zero page, E820 map, protected-mode entry), verified with Alpine Linux 6.12 reaching a serial shell and discovering ACPI + IOAPIC under WHPX.
-- **Modern VirtIO 1.0 & Hardened `.qcow2`** — VirtIO-Blk and VirtIO-Net over PCI with scatter-gather DMA and bounds checking, plus `.qcow2` copy-on-write with refcount table growth, cluster reuse, read-only backing-file chains (`MAX_BACKING_DEPTH = 16`), raw images, and read-only `--cdrom` media.
-- **Pure-Rust SLIRP NAT & Intel AC97 Audio** — Guest gets DHCP `10.0.2.15`, gateway/DNS at `10.0.2.2`/`10.0.2.3`, ARP/ICMP, and TCP/UDP NAT proxying over `smoltcp` (no TAP driver), plus AC97 PCM DMA playback via `cpal`/WASAPI with null-sink fallback.
+- **eframe/egui VM Launcher** — Double-click `rqem.exe` (release builds are GUI-subsystem: *no console window*). Includes a guided **New VM wizard** (OS auto-detection), categorized **Settings** modal, right-click VM menu (`Clone`, `Remove`, `Show in Explorer`, `Sort`), offline **Snapshots**, persistent profiles (`%APPDATA%\RQEM\vms.cfg`), running VM toolbar (`Ctrl+Alt+Del`, `Fullscreen`), live `Net TX / RX` stats, and a silent **GitHub Releases** update checker.
+- **SeaBIOS + EDK II UEFI & Standard VGA** — SeaBIOS boots modern VirtIO-Blk `00:05.0` cleanly (APM/SMI `0xB2`/`0xB3` + `0xF000_0000..0xFEC0_0000` MMIO window + `0xCF9` reset handling), plus EDK II UEFI (`--uefi`, `--uefi-code`, optional writable `--uefi-vars` NVRAM).
+- **Multi-Format Storage (`rqem-block` + `rqem img`)** — `.qcow2` (v2/v3, COW, refcount table growth, cluster reuse, backing files), `.vdi` (fixed/dynamic R/W), `.vmdk` (`monolithicSparse` R/W), `.vhd` (fixed/dynamic R/W), `.vhdx` (read + write-to-allocated), `.raw`, and `.iso`, plus `rqem img info|create|resize|convert|check`.
+- **Pure-Rust SLIRP NAT & Intel AC97 Audio** — Guest gets DHCP `10.0.2.15`, gateway/DNS at `10.0.2.2`/`10.0.2.3`, TCP & UDP port forwarding (`--hostfwd`), automatic secondary-IP reaping, and AC97 PCM DMA playback via `cpal`/WASAPI with null-sink fallback.
 
 ---
 
@@ -90,7 +88,7 @@ Requires **Rust 1.85+** on Windows (`x86_64-pc-windows-gnu` or `msvc`). WHPX req
 ```powershell
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace            # 74 unit tests
+cargo test --workspace            # 85 unit tests
 cargo test --release -p rqem-cli --test linux_boot_whpx -- --ignored --test-threads=1 # 5 WHPX integration tests
 cargo build --release -p rqem-cli # -> target\release\rqem.exe
 ```
@@ -133,8 +131,8 @@ flowchart LR
 - `vgabios-stdvga.bin` — Standard VGA BIOS
 - `edk2-x86_64-code.fd` — TianoCore EDK II UEFI firmware (`--uefi`, supports GOP + VirtIO-Blk `BOOTX64.EFI` execution and optional writable `--uefi-vars`)
 
-**v0.12.0 scope (verified):**
-- **74 unit tests** pass (`cargo test --workspace`) plus **5 ignored WHPX integration tests** (`cargo test --release -p rqem-cli --test linux_boot_whpx -- --ignored --test-threads=1`):
+**v0.14.0 scope (verified):**
+- **85 unit tests** pass (`cargo test --workspace`) plus **5 ignored WHPX integration tests** (`cargo test --release -p rqem-cli --test linux_boot_whpx -- --ignored --test-threads=1`):
   - `alpine_linux_boots_to_serial_shell_whpx` — Alpine Linux 6.12 reaches serial shell under WHPX
   - `repeated_whpx_vm_boot_shutdown_cycles` — repeated boot/shutdown lifecycle stability
   - `edk2_uefi_boots_to_dxe_bds_whpx` — EDK II reaches DXE/BDS with direct GPA framebuffer mapping

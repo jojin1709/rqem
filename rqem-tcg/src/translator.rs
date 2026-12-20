@@ -359,6 +359,25 @@ pub fn translate_one(mem: &GuestMemory, gpa: u64) -> Result<IrBlock, TranslateEr
                 },
             }
         }
+        0xC6 => {
+            let (reg_field, rm) = c.modrm()?;
+            if reg_field.0 & 7 != 0 {
+                return Err(TranslateError::UnsupportedForm {
+                    gpa: op_gpa,
+                    what: "C6 /digit != 0".to_string(),
+                    bytes: raw[..c.pos.min(avail)].to_vec(),
+                });
+            }
+            let imm = c.u8()? as u64;
+            match rm {
+                Rm::Reg(r) => IrOp::MovImm { dst: r, imm },
+                Rm::Mem(m) => IrOp::StoreImm {
+                    mem: m,
+                    imm,
+                    size: 1,
+                },
+            }
+        }
         0xC7 => {
             let (reg_field, rm) = c.modrm()?;
             if reg_field.0 & 7 != 0 {
@@ -608,6 +627,40 @@ mod tests {
         // EB FE = jmp $ (rel8 -2)
         let b = tr(&[0xEB, 0xFE]);
         assert_eq!(b.ops[0], IrOp::Jump { target: 0x100 });
+    }
+
+    #[test]
+    fn mov_byte_opcodes_decode() {
+        // 88 03 = mov byte ptr [rbx], al
+        let b1 = tr(&[0x88, 0x03]);
+        assert!(matches!(
+            b1.ops[0],
+            IrOp::Store {
+                src: Reg::RAX,
+                size: 1,
+                ..
+            }
+        ));
+        // 8A 03 = mov al, byte ptr [rbx]
+        let b2 = tr(&[0x8A, 0x03]);
+        assert!(matches!(
+            b2.ops[0],
+            IrOp::Load {
+                dst: Reg::RAX,
+                size: 1,
+                ..
+            }
+        ));
+        // C6 03 55 = mov byte ptr [rbx], 0x55
+        let b3 = tr(&[0xC6, 0x03, 0x55]);
+        assert!(matches!(
+            b3.ops[0],
+            IrOp::StoreImm {
+                imm: 0x55,
+                size: 1,
+                ..
+            }
+        ));
     }
 
     #[test]

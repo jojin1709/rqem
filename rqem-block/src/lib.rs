@@ -21,7 +21,7 @@ pub use raw::RawImage;
 pub use vdi::{VdiHeader, VdiImage};
 pub use vhd::{VhdHeader, VhdImage};
 pub use vhdx::{VhdxHeader, VhdxImage};
-pub use vmdk::{VmdkHeader, VmdkImage};
+pub use vmdk::{VmdkDescriptorImage, VmdkHeader, VmdkImage};
 
 use std::fmt;
 use std::io;
@@ -142,11 +142,10 @@ pub(crate) fn open_image_with_depth(
         return Ok(Box::new(VmdkImage::open(path, !readonly)?));
     }
 
-    // 3. VMware text descriptor VMDK (multi-extent) — reject cleanly instead of raw corruption.
+    // 3. VMware text descriptor VMDK (multi-extent `SPARSE` / `FLAT`).
     if n >= 21 && &head[..21] == b"# Disk DescriptorFile" {
-        return Err(BlockError::UnsupportedFeature(
-            "split/text-descriptor VMDK (convert to monolithicSparse or qcow2)",
-        ));
+        drop(f);
+        return Ok(Box::new(VmdkDescriptorImage::open(path, !readonly)?));
     }
 
     // 4. Microsoft VHDX ("vhdxfile")

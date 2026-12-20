@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>RQEM: Pure-Rust x86_64 VMM for Windows</title>
-  <meta name="description" content="RQEM (Rust Quick Emulator) v0.12.0 is a pure-Rust x86_64 VMM for Windows with WHPX acceleration, SeaBIOS + EDK II UEFI, ACPI 2.0+ & IOAPIC, hardened QCOW2, SLIRP NAT, and an eframe/egui VM launcher." />
+  <meta name="description" content="RQEM (Rust Quick Emulator) v0.14.0 is a pure-Rust x86_64 VMM for Windows with WHPX acceleration, SeaBIOS + EDK II UEFI, ACPI 2.0+ & IOAPIC, QCOW2/VDI/VMDK/VHD/VHDX, SLIRP NAT (TCP/UDP port forward), and an eframe/egui VM launcher." />
   <link rel="icon" type="image/png" href="./assets/logo.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -37,7 +37,7 @@
           <div>
             <div class="hero__mark">
               <img src="./assets/logo.png" alt="RQEM emblem" width="52" height="52" />
-              <span class="hero__ver">Rust Quick Emulator v0.12.0</span>
+              <span class="hero__ver">Rust Quick Emulator v0.14.0</span>
             </div>
             <h1 class="hero__head">Pure-Rust x86_64 virtualization on Windows.</h1>
             <p class="hero__lead">Boot real Linux kernels and UEFI apps under WHPX with ACPI, IOAPIC, hardened QCOW2, and zero C dependencies.</p>
@@ -93,7 +93,7 @@ RQEM_BOOT_OK</code></pre>
             <div class="stat__label">Workspace crates (pure Rust)</div>
           </div>
           <div>
-            <div class="stat__val">74 + 5</div>
+            <div class="stat__val">85 + 5</div>
             <div class="stat__label">Unit &amp; WHPX integration tests</div>
           </div>
           <div>
@@ -114,7 +114,7 @@ RQEM_BOOT_OK</code></pre>
           <thead>
             <tr>
               <th>Dimension</th>
-              <th>RQEM v0.12.0</th>
+              <th>RQEM v0.14.0</th>
               <th>VirtualBox</th>
               <th>VMware Workstation</th>
               <th>QEMU (Windows)</th>
@@ -184,7 +184,7 @@ RQEM_BOOT_OK</code></pre>
               <li><span>Verified guests</span><span>Alpine 6.12 + EDK II BOOTX64.EFI</span></li>
               <li><span>Firmware</span><span class="mono">SeaBIOS + EDK II UEFI (--uefi-vars)</span></li>
               <li><span>Platform</span><span class="mono">ACPI 2.0+ (SPCR) + 82093AA IOAPIC</span></li>
-              <li><span>Disk formats</span><span class="mono">qcow2 (COW, backing, grow), raw, iso</span></li>
+              <li><span>Disk formats</span><span class="mono">qcow2, vdi, vmdk, vhd, vhdx, raw, iso</span></li>
             </ul>
           </div>
         </div>
@@ -332,7 +332,7 @@ RQEM_BOOT_OK</code></pre>
             <span>Integration test</span>
             <span>cargo test</span>
           </div>
-          <pre><code><span class="comment"># 74 unit tests + 5 release WHPX integration tests</span>
+          <pre><code><span class="comment"># 85 unit tests + 5 release WHPX integration tests</span>
 <span class="token">cargo</span> test --workspace
 <span class="token">cargo</span> test --release -p rqem-cli --test linux_boot_whpx -- --ignored --test-threads=1
 test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span>

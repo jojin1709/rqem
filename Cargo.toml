@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 authors = ["Jojin John"]
@@ -25,13 +25,13 @@ categories = ["emulators", "virtualization"]
 unsafe_code = "warn"
 
 [workspace.dependencies]
-rqem-core = { version = "0.13.0", path = "rqem-core" }
-rqem-block = { version = "0.13.0", path = "rqem-block" }
-rqem-devices = { version = "0.13.0", path = "rqem-devices" }
-rqem-tcg = { version = "0.13.0", path = "rqem-tcg" }
-rqem-accel = { version = "0.13.0", path = "rqem-accel" }
-rqem-ui = { version = "0.13.0", path = "rqem-ui" }
-rqem-net = { version = "0.13.0", path = "rqem-net" }
+rqem-core = { version = "0.14.0", path = "rqem-core" }
+rqem-block = { version = "0.14.0", path = "rqem-block" }
+rqem-devices = { version = "0.14.0", path = "rqem-devices" }
+rqem-tcg = { version = "0.14.0", path = "rqem-tcg" }
+rqem-accel = { version = "0.14.0", path = "rqem-accel" }
+rqem-ui = { version = "0.14.0", path = "rqem-ui" }
+rqem-net = { version = "0.14.0", path = "rqem-net" }
 
 [profile.release]
 opt-level = 3
