@@ -458,8 +458,8 @@ fn build_machine(
     if ram_bytes < 1024 * 1024 {
         return Err("--memory-mib must be at least 1".into());
     }
-    gui.vga.lock().unwrap().reset();
-    gui.ps2.lock().unwrap().reset();
+    gui.vga.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    gui.ps2.lock().unwrap_or_else(|e| e.into_inner()).reset();
     let mut machine = Machine::new(ram_bytes);
     let extended_kb = ((ram_bytes - 1024 * 1024) / 1024) as u32;
 

@@ -515,8 +515,8 @@ impl MmioDevice for VgaLegacyWindow {
     }
 
     fn mmio_write(&mut self, gpa: u64, size: u8, val: u64, _ctx: &mut BusCtx<'_>) {
-        let mut st = self.state.lock().unwrap();
-        let n = size as usize;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = (size as usize).min(8);
         let bytes = val.to_le_bytes();
         match gpa {
             0xB8000..0xC0000 => {
@@ -535,7 +535,7 @@ impl MmioDevice for VgaLegacyWindow {
                     st.dirty = true;
                 }
             }
-            _ => {
+            0xA0000..0xB0000 => {
                 let i = (gpa - 0xA0000) as usize;
                 if i < st.vbe_fb.len() {
                     let m = n.min(st.vbe_fb.len() - i);
@@ -543,6 +543,7 @@ impl MmioDevice for VgaLegacyWindow {
                     st.dirty = true;
                 }
             }
+            _ => {}
         }
     }
 }

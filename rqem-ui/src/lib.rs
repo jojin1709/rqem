@@ -776,8 +776,12 @@ impl RqemApp {
         }
         self.last_fb_render = Instant::now();
         let (vw, vh) = {
-            let mut fb = self.res.framebuffer.write().unwrap();
-            let mut st = self.res.vga.lock().unwrap();
+            let mut fb = self
+                .res
+                .framebuffer
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut st = self.res.vga.lock().unwrap_or_else(|e| e.into_inner());
             if st.dirty {
                 st.render(&mut fb);
             }
@@ -786,7 +790,11 @@ impl RqemApp {
         if vw == 0 || vh == 0 {
             return;
         }
-        let fb = self.res.framebuffer.read().unwrap();
+        let fb = self
+            .res
+            .framebuffer
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         if fb.pixels.len() < vw * vh * 4 {
             return;
         }
