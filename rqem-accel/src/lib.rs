@@ -37,6 +37,8 @@ pub struct RunOptions {
     pub verbose: bool,
     /// Where the vCPU starts: BIOS reset vector or direct Linux entry.
     pub entry: EntryPoint,
+    /// CPU execution cap percentage (`1..=100`, default `100` = unthrottled).
+    pub cpu_cap_pct: u8,
 }
 
 impl Default for RunOptions {
@@ -46,6 +48,7 @@ impl Default for RunOptions {
             stop: Arc::new(AtomicBool::new(false)),
             verbose: false,
             entry: EntryPoint::BiosReset,
+            cpu_cap_pct: 100,
         }
     }
 }

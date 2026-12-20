@@ -8,6 +8,8 @@
 //!
 //! Copyright (C) 2026 Jojin John — Licensed under GPL-2.0-or-later (see LICENSE).
 
+mod storage;
+
 use eframe::egui::{self, Color32, ColorImage, RichText, Rounding, Stroke, TextureHandle, Vec2};
 use rqem_devices::ps2::{inject_key_set2, inject_mouse_buttons, inject_mouse_move, Ps2Handle};
 use rqem_devices::{Framebuffer, SharedVgaState};
@@ -56,11 +58,12 @@ enum SettingsTab {
     Audio,
     Network,
     Serial,
+    Snapshots,
     Updates,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::System,
         Self::Storage,
@@ -68,6 +71,7 @@ impl SettingsTab {
         Self::Audio,
         Self::Network,
         Self::Serial,
+        Self::Snapshots,
         Self::Updates,
     ];
 
@@ -80,6 +84,7 @@ impl SettingsTab {
             Self::Audio => "Audio",
             Self::Network => "Network",
             Self::Serial => "Serial & Logs",
+            Self::Snapshots => "Snapshots",
             Self::Updates => "Updates",
         }
     }
@@ -93,6 +98,7 @@ impl SettingsTab {
             Self::Audio => "AUD",
             Self::Network => "NET",
             Self::Serial => "COM",
+            Self::Snapshots => "SNP",
             Self::Updates => "UPD",
         }
     }
@@ -100,12 +106,13 @@ impl SettingsTab {
     fn keywords(self) -> &'static str {
         match self {
             Self::General => "general name description notes os badge identity",
-            Self::System => "system memory ram cpu processor acceleration whpx tcg firmware bios uefi nvram vars",
-            Self::Storage => "storage disk qcow2 raw img cdrom iso optical virtio blk",
+            Self::System => "system memory ram cpu processor cap execution acceleration whpx tcg firmware bios uefi nvram vars",
+            Self::Storage => "storage disk qcow2 raw img cdrom iso optical virtio blk vdi vmdk vhd vhdx",
             Self::Display => "display vga bochs vbe framebuffer graphics",
             Self::Audio => "audio sound ac97 cpal wasapi",
-            Self::Network => "network nat slirp virtio net ip dns gateway",
+            Self::Network => "network nat slirp virtio net ip dns gateway port forward",
             Self::Serial => "serial com1 uart 16550 logs verbose diagnostics spcr",
+            Self::Snapshots => "snapshot backup restore checkpoint disk",
             Self::Updates => "updates version release github check",
         }
     }
@@ -116,12 +123,14 @@ pub struct VmConfig {
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub memory_mib: u64,
+    pub cpu_cap_pct: u8,
     pub net: bool,
     pub audio: bool,
     pub accel: String,
     pub uefi: bool,
     pub uefi_vars: Option<PathBuf>,
     pub verbose: bool,
+    pub port_forwards: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,12 +179,24 @@ struct VmProfile {
     disk: Option<PathBuf>,
     cdrom: Option<PathBuf>,
     memory_mib: u64,
+    cpu_cap_pct: u8,
     net: bool,
     audio: bool,
     accel: String,
     uefi: bool,
     uefi_vars: Option<PathBuf>,
     verbose: bool,
+    port_forwards: Vec<String>,
+}
+
+fn badge_from_str(s: &str) -> &'static str {
+    match s {
+        "LNX" => "LNX",
+        "WIN" => "WIN",
+        "EFI" => "EFI",
+        "ISO" => "ISO",
+        _ => "VM",
+    }
 }
 
 impl VmProfile {
@@ -184,12 +205,52 @@ impl VmProfile {
             disk: self.disk.clone(),
             cdrom: self.cdrom.clone(),
             memory_mib: self.memory_mib,
+            cpu_cap_pct: self.cpu_cap_pct,
             net: self.net,
             audio: self.audio,
             accel: self.accel.clone(),
             uefi: self.uefi,
             uefi_vars: self.uefi_vars.clone(),
             verbose: self.verbose,
+            port_forwards: self.port_forwards.clone(),
+        }
+    }
+
+    fn to_saved(&self) -> storage::SavedVm {
+        storage::SavedVm {
+            name: self.name.clone(),
+            badge: self.badge.to_string(),
+            description: self.description.clone(),
+            disk: self.disk.clone(),
+            cdrom: self.cdrom.clone(),
+            memory_mib: self.memory_mib,
+            cpu_cap_pct: self.cpu_cap_pct,
+            net: self.net,
+            audio: self.audio,
+            accel: self.accel.clone(),
+            uefi: self.uefi,
+            uefi_vars: self.uefi_vars.clone(),
+            verbose: self.verbose,
+            port_forwards: self.port_forwards.clone(),
+        }
+    }
+
+    fn from_saved(s: storage::SavedVm) -> Self {
+        Self {
+            name: s.name,
+            badge: badge_from_str(&s.badge),
+            description: s.description,
+            disk: s.disk,
+            cdrom: s.cdrom,
+            memory_mib: s.memory_mib,
+            cpu_cap_pct: s.cpu_cap_pct,
+            net: s.net,
+            audio: s.audio,
+            accel: s.accel,
+            uefi: s.uefi,
+            uefi_vars: s.uefi_vars,
+            verbose: s.verbose,
+            port_forwards: s.port_forwards,
         }
     }
 
@@ -364,6 +425,9 @@ struct RqemApp {
     system_sub: SystemSubTab,
     settings_search: String,
     settings_draft: Option<VmProfile>,
+    new_fwd_input: String,
+    new_snap_name: String,
+    snap_feedback: Option<String>,
     show_about: bool,
     vm_search: String,
     update_status: UpdateStatus,
@@ -393,12 +457,14 @@ impl RqemApp {
                     disk: None,
                     cdrom: None,
                     memory_mib: 1024,
+                    cpu_cap_pct: 100,
                     net: true,
                     audio: true,
                     accel: "auto".to_string(),
                     uefi: false,
                     uefi_vars: None,
                     verbose: false,
+                    port_forwards: Vec::new(),
                 }],
                 selected: 0,
                 power: PowerState::Running,
@@ -408,6 +474,9 @@ impl RqemApp {
                 system_sub: SystemSubTab::Motherboard,
                 settings_search: String::new(),
                 settings_draft: None,
+                new_fwd_input: String::new(),
+                new_snap_name: String::new(),
+                snap_feedback: None,
                 show_about: false,
                 vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
@@ -432,20 +501,29 @@ impl RqemApp {
                 vm_events: Some(events),
                 last_error: None,
                 accel_label,
-                profiles: vec![VmProfile {
-                    name: "Default VM".to_string(),
-                    badge: "VM",
-                    description: String::new(),
-                    disk: None,
-                    cdrom: None,
-                    memory_mib: defaults.memory_mib,
-                    net: defaults.net,
-                    audio: defaults.audio,
-                    accel: defaults.accel,
-                    uefi: defaults.uefi,
-                    uefi_vars: None,
-                    verbose: false,
-                }],
+                profiles: {
+                    let loaded = storage::load_profiles();
+                    if loaded.is_empty() {
+                        vec![VmProfile {
+                            name: "Default VM".to_string(),
+                            badge: "VM",
+                            description: String::new(),
+                            disk: None,
+                            cdrom: None,
+                            memory_mib: defaults.memory_mib,
+                            cpu_cap_pct: 100,
+                            net: defaults.net,
+                            audio: defaults.audio,
+                            accel: defaults.accel,
+                            uefi: defaults.uefi,
+                            uefi_vars: None,
+                            verbose: false,
+                            port_forwards: Vec::new(),
+                        }]
+                    } else {
+                        loaded.into_iter().map(VmProfile::from_saved).collect()
+                    }
+                },
                 selected: 0,
                 power: PowerState::PoweredOff,
                 show_settings: false,
@@ -454,6 +532,9 @@ impl RqemApp {
                 system_sub: SystemSubTab::Motherboard,
                 settings_search: String::new(),
                 settings_draft: None,
+                new_fwd_input: String::new(),
+                new_snap_name: String::new(),
+                snap_feedback: None,
                 show_about: false,
                 vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
@@ -465,6 +546,14 @@ impl RqemApp {
                 mouse_buttons: 0,
             },
         }
+    }
+
+    fn persist_profiles(&self) {
+        if self.direct_only {
+            return;
+        }
+        let saved: Vec<_> = self.profiles.iter().map(VmProfile::to_saved).collect();
+        storage::save_profiles(&saved);
     }
 
     fn open_settings(&mut self, tab: SettingsTab) {
@@ -483,6 +572,7 @@ impl RqemApp {
         cloned.name = unique_clone_name(&cloned.name, &self.profiles);
         self.profiles.push(cloned);
         self.selected = self.profiles.len() - 1;
+        self.persist_profiles();
     }
 
     fn remove_vm(&mut self, idx: usize) {
@@ -494,6 +584,7 @@ impl RqemApp {
             if self.selected >= self.profiles.len() {
                 self.selected = self.profiles.len() - 1;
             }
+            self.persist_profiles();
         }
     }
 
@@ -506,6 +597,7 @@ impl RqemApp {
         if let Some(pos) = self.profiles.iter().position(|p| p.name == sel_name) {
             self.selected = pos;
         }
+        self.persist_profiles();
     }
 
     fn start_update_check(&mut self) {
@@ -817,14 +909,17 @@ impl eframe::App for RqemApp {
                             disk: None,
                             cdrom: None,
                             memory_mib: 1024,
+                            cpu_cap_pct: 100,
                             net: true,
                             audio: true,
                             accel: "auto".to_string(),
                             uefi: false,
                             uefi_vars: None,
                             verbose: false,
+                            port_forwards: Vec::new(),
                         });
                         self.selected = self.profiles.len() - 1;
+                        self.persist_profiles();
                     }
                     if ui
                         .add_enabled(
@@ -1676,10 +1771,21 @@ impl eframe::App for RqemApp {
                                                             .spacing([18.0, 10.0])
                                                             .show(ui, |ui| {
                                                                 ui.label("Processors");
-                                                                ui.label("1 vCPU");
+                                                                ui.label("1 vCPU (SMP >1 not yet implemented)");
                                                                 ui.end_row();
-                                                                ui.label("SMP (>1 vCPU)");
-                                                                ui.label("Not yet implemented");
+                                                                ui.label("Execution Cap");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    let mut cap = p.cpu_cap_pct as u32;
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Slider::new(&mut cap, 10..=100)
+                                                                                .suffix("%"),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        p.cpu_cap_pct = cap as u8;
+                                                                    }
+                                                                });
                                                                 ui.end_row();
                                                             });
                                                     }
@@ -1831,6 +1937,109 @@ impl eframe::App for RqemApp {
                                                         ui.label("Pure-Rust smoltcp (no TAP driver required)");
                                                         ui.end_row();
                                                     });
+                                                ui.add_space(10.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                ui.label(RichText::new("Port Forwarding (Host TCP -> Guest)").strong().size(13.0));
+                                                ui.add_space(4.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(&mut self.new_fwd_input)
+                                                                .hint_text("e.g. 2222:22")
+                                                                .desired_width(140.0),
+                                                        );
+                                                        if ui.button("Add Rule").clicked() {
+                                                            let rule = self.new_fwd_input.trim().to_string();
+                                                            if let Some((h, g)) = rule.split_once(':') {
+                                                                if h.trim().parse::<u16>().is_ok_and(|x| x > 0)
+                                                                    && g.trim().parse::<u16>().is_ok_and(|x| x > 0)
+                                                                    && !p.port_forwards.contains(&rule)
+                                                                {
+                                                                    p.port_forwards.push(rule);
+                                                                    self.new_fwd_input.clear();
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                    let mut remove_idx = None;
+                                                    for (ri, r) in p.port_forwards.iter().enumerate() {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(format!("127.0.0.1:{r} -> 10.0.2.15"));
+                                                            if ui.small_button("Remove").clicked() {
+                                                                remove_idx = Some(ri);
+                                                            }
+                                                        });
+                                                    }
+                                                    if let Some(ri) = remove_idx {
+                                                        p.port_forwards.remove(ri);
+                                                    }
+                                                });
+                                            }
+                                            SettingsTab::Snapshots => {
+                                                ui.label(RichText::new("Offline VM Snapshots").strong().size(13.5));
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("Saves the VM configuration and copies the attached disk image when powered off.")
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(&mut self.new_snap_name)
+                                                                .hint_text("Snapshot name...")
+                                                                .desired_width(200.0),
+                                                        );
+                                                        if ui.button("Take Snapshot").clicked() {
+                                                            let saved = p.to_saved();
+                                                            match storage::take_snapshot(&saved, &self.new_snap_name) {
+                                                                Ok(s) => {
+                                                                    self.snap_feedback = Some(format!("Saved snapshot '{}'.", s.name));
+                                                                    self.new_snap_name.clear();
+                                                                }
+                                                                Err(e) => {
+                                                                    self.snap_feedback = Some(format!("Error: {e}"));
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                if let Some(msg) = &self.snap_feedback {
+                                                    ui.label(RichText::new(msg).size(11.5).color(Color32::from_rgb(0x9A, 0xD1, 0xFF)));
+                                                }
+                                                ui.add_space(8.0);
+                                                ui.separator();
+                                                let snaps = storage::list_snapshots(&p.name);
+                                                if snaps.is_empty() {
+                                                    ui.label(RichText::new("No snapshots yet.").color(Color32::from_rgb(0x8B, 0x94, 0x9E)));
+                                                } else {
+                                                    for s in snaps {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(format!("{}  ({} MB, cap {}%)", s.name, s.memory_mib, s.cpu_cap_pct));
+                                                            if ui.add_enabled(!locked, egui::Button::new("Restore")).clicked() {
+                                                                match storage::restore_snapshot(&s) {
+                                                                    Ok(()) => {
+                                                                        p.memory_mib = s.memory_mib;
+                                                                        p.cpu_cap_pct = s.cpu_cap_pct;
+                                                                        p.uefi = s.uefi;
+                                                                        p.net = s.net;
+                                                                        p.audio = s.audio;
+                                                                        self.snap_feedback = Some(format!("Restored '{}'.", s.name));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        self.snap_feedback = Some(format!("Restore failed: {e}"));
+                                                                    }
+                                                                }
+                                                            }
+                                                            if ui.add_enabled(!locked, egui::Button::new("Delete")).clicked() {
+                                                                let _ = storage::delete_snapshot(&s);
+                                                                self.snap_feedback = Some(format!("Deleted '{}'.", s.name));
+                                                            }
+                                                        });
+                                                    }
+                                                }
                                             }
                                             SettingsTab::Serial => {
                                                 ui.label(RichText::new("Serial Port & Diagnostics").strong().size(13.5));
@@ -1937,6 +2146,7 @@ impl eframe::App for RqemApp {
             if commit_changes {
                 if let Some(draft) = self.settings_draft.take() {
                     self.profiles[self.selected] = draft;
+                    self.persist_profiles();
                 }
                 self.show_settings = false;
             } else if cancel_changes || !open {
@@ -2154,12 +2364,14 @@ mod tests {
             disk: Some(PathBuf::from("a.qcow2")),
             cdrom: None,
             memory_mib: 2048,
+            cpu_cap_pct: 80,
             net: true,
             audio: false,
             accel: "whpx".into(),
             uefi: true,
             uefi_vars: Some(PathBuf::from("vars.fd")),
             verbose: true,
+            port_forwards: vec!["2222:22".into()],
         };
         let cfg = p.to_config();
         assert_eq!(cfg.memory_mib, 2048);

@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
@@ -162,6 +162,45 @@ struct UdpSession {
 
 // --- SLIRP ------------------------------------------------------------------
 
+/// TCP port forwarding rule: host `127.0.0.1:host_port` -> guest `10.0.2.15:guest_port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortForwardRule {
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+impl PortForwardRule {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (h, g) = s.trim().split_once(':')?;
+        let host_port: u16 = h.trim().parse().ok()?;
+        let guest_port: u16 = g.trim().parse().ok()?;
+        if host_port == 0 || guest_port == 0 {
+            return None;
+        }
+        Some(Self {
+            host_port,
+            guest_port,
+        })
+    }
+
+    pub fn format_pair(self) -> String {
+        format!("{}:{}", self.host_port, self.guest_port)
+    }
+}
+
+struct ForwardListener {
+    rule: PortForwardRule,
+    listener: TcpListener,
+}
+
+struct ForwardSession {
+    handle: SocketHandle,
+    stream: TcpStream,
+    pending_to_guest: Vec<u8>,
+}
+
+const MAX_FORWARD_SESSIONS: usize = 32;
+
 pub struct Slirp {
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -172,6 +211,9 @@ pub struct Slirp {
     raw_udp_handle: SocketHandle,
     tcp_sessions: Vec<TcpSession>,
     udp_sessions: Vec<UdpSession>,
+    forward_listeners: Vec<ForwardListener>,
+    forward_sessions: Vec<ForwardSession>,
+    next_ephemeral_port: u16,
     secondary_ips: Vec<Ipv4Address>,
     guest_mac: EthernetAddress,
     started: StdInstant,
@@ -236,6 +278,9 @@ impl Slirp {
                 raw_udp_handle,
                 tcp_sessions: Vec::new(),
                 udp_sessions: Vec::new(),
+                forward_listeners: Vec::new(),
+                forward_sessions: Vec::new(),
+                next_ephemeral_port: 49152,
                 secondary_ips: Vec::new(),
                 guest_mac: EthernetAddress::from_bytes(&guest_mac),
                 started: StdInstant::now(),
@@ -271,14 +316,119 @@ impl Slirp {
         SmolInstant::from_millis(self.started.elapsed().as_millis() as i64)
     }
 
+    /// Bind host TCP listeners (`127.0.0.1:host_port`) that forward into
+    /// guest `10.0.2.15:guest_port`. Bind errors are returned as warnings
+    /// without failing valid rules.
+    pub fn set_port_forwards(&mut self, rules: &[PortForwardRule]) -> Vec<String> {
+        self.forward_listeners.clear();
+        let mut errs = Vec::new();
+        for &rule in rules {
+            match TcpListener::bind(("127.0.0.1", rule.host_port)) {
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    self.forward_listeners
+                        .push(ForwardListener { rule, listener });
+                }
+                Err(e) => errs.push(format!("port {}: {e}", rule.host_port)),
+            }
+        }
+        errs
+    }
+
     pub fn poll(&mut self) {
         let now = self.now();
         self.iface.poll(now, &mut self.dev, &mut self.sockets);
         self.serve_dhcp();
         self.sniff_new_flows();
+        self.accept_port_forwards();
         self.bridge_sessions();
+        self.bridge_forward_sessions();
         let now = self.now();
         self.iface.poll(now, &mut self.dev, &mut self.sockets);
+    }
+
+    fn accept_port_forwards(&mut self) {
+        let mut accepted = Vec::new();
+        for fl in &self.forward_listeners {
+            while self.forward_sessions.len() + accepted.len() < MAX_FORWARD_SESSIONS {
+                match fl.listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        accepted.push((fl.rule.guest_port, stream));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        for (guest_port, stream) in accepted {
+            let local_port = self.next_ephemeral_port;
+            self.next_ephemeral_port = if self.next_ephemeral_port >= 65000 {
+                49152
+            } else {
+                self.next_ephemeral_port + 1
+            };
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 8192]),
+                tcp::SocketBuffer::new(vec![0; 8192]),
+            );
+            let dst = IpEndpoint::new(guest_ip().into(), guest_port);
+            if sock.connect(self.iface.context(), dst, local_port).is_ok() {
+                let handle = self.sockets.add(sock);
+                self.forward_sessions.push(ForwardSession {
+                    handle,
+                    stream,
+                    pending_to_guest: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn bridge_forward_sessions(&mut self) {
+        let mut i = 0;
+        while i < self.forward_sessions.len() {
+            let mut dead = false;
+            {
+                let sess = &mut self.forward_sessions[i];
+                let sock = self.sockets.get_mut::<tcp::Socket>(sess.handle);
+                // Host -> guest
+                if sess.pending_to_guest.len() < MAX_PENDING_TO_GUEST {
+                    let mut buf = [0u8; 4096];
+                    match sess.stream.read(&mut buf) {
+                        Ok(0) => sock.close(),
+                        Ok(n) => sess.pending_to_guest.extend_from_slice(&buf[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => dead = true,
+                    }
+                }
+                if !sess.pending_to_guest.is_empty() && sock.can_send() {
+                    if let Ok(sent) = sock.send_slice(&sess.pending_to_guest) {
+                        sess.pending_to_guest.drain(..sent);
+                    }
+                }
+                // Guest -> host
+                if sock.can_recv() {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = sock.recv_slice(&mut buf) {
+                        if n > 0 && sess.stream.write_all(&buf[..n]).is_err() {
+                            dead = true;
+                        }
+                    }
+                }
+                if !sock.is_open()
+                    || (matches!(sock.state(), tcp::State::Closed)
+                        && sess.pending_to_guest.is_empty())
+                {
+                    dead = true;
+                }
+            }
+            if dead {
+                let sess = self.forward_sessions.swap_remove(i);
+                self.sockets.remove(sess.handle);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn ensure_secondary_ip(&mut self, ip: Ipv4Address) {
@@ -799,6 +949,16 @@ mod tests {
             dhcp.windows(3).any(|w| w == [53, 1, 2]),
             "OFFER option present"
         );
+    }
+
+    #[test]
+    fn port_forward_rule_parse_and_format() {
+        let r = PortForwardRule::parse("2222:22").unwrap();
+        assert_eq!(r.host_port, 2222);
+        assert_eq!(r.guest_port, 22);
+        assert_eq!(r.format_pair(), "2222:22");
+        assert!(PortForwardRule::parse("0:22").is_none());
+        assert!(PortForwardRule::parse("bad").is_none());
     }
 
     #[test]

@@ -283,6 +283,16 @@ pub fn translate_one(mem: &GuestMemory, gpa: u64) -> Result<IrBlock, TranslateEr
                 IrOp::MovImm { dst: r, imm }
             }
         }
+        0x88 => {
+            // `mov r/m8, r8`
+            let (reg, rm) = c.modrm()?;
+            return Ok(finish(gpa, &c, mov_to_rm(reg, &rm, 1)));
+        }
+        0x8A => {
+            // `mov r8, r/m8`
+            let (reg, rm) = c.modrm()?;
+            return Ok(finish(gpa, &c, mov_to_reg(reg, &rm, 1)));
+        }
         0x89 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 => {
             // `op r/m, reg`
             let (reg, rm) = c.modrm()?;

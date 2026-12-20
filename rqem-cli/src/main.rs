@@ -70,11 +70,13 @@ pub struct RunConfig {
     pub initrd: Option<PathBuf>,
     pub append: Option<String>,
     pub memory_mib: u64,
+    pub cpu_cap_pct: u8,
     pub accel: String,
     pub max_exits: Option<u64>,
     pub verbose: bool,
     pub nographic: bool,
     pub net: String,
+    pub port_forwards: Vec<rqem_net::PortForwardRule>,
     pub audio: bool,
 }
 
@@ -101,11 +103,13 @@ impl Default for RunConfig {
             initrd: None,
             append: None,
             memory_mib: 128,
+            cpu_cap_pct: 100,
             accel: "auto".to_string(),
             max_exits: None,
             verbose: false,
             nographic: false,
             net: "user".to_string(),
+            port_forwards: Vec::new(),
             audio: true,
         }
     }
@@ -391,7 +395,13 @@ fn build_machine(
         stop: Arc::clone(stop),
     };
     if cfg.net == "user" {
-        let (slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        let (mut slirp, _unused) = rqem_net::Slirp::new(rqem_net::DEFAULT_GUEST_MAC);
+        if !cfg.port_forwards.is_empty() {
+            let errs = slirp.set_port_forwards(&cfg.port_forwards);
+            for err in errs {
+                eprintln!("[rqem] warning: port forward failed: {err}");
+            }
+        }
         let (handle, join) = slirp.spawn_stoppable(Arc::clone(stop));
         slirp_guard.join = Some(join);
         let (dev, bar) = pci_bus
@@ -703,7 +713,13 @@ async fn main() -> ExitCode {
                     disk: vm.disk,
                     cdrom: vm.cdrom,
                     memory_mib: vm.memory_mib,
+                    cpu_cap_pct: vm.cpu_cap_pct.clamp(1, 100),
                     net: if vm.net { "user".into() } else { "none".into() },
+                    port_forwards: vm
+                        .port_forwards
+                        .iter()
+                        .filter_map(|s| rqem_net::PortForwardRule::parse(s))
+                        .collect(),
                     audio: vm.audio,
                     accel: vm.accel,
                     uefi: vm.uefi,
@@ -732,6 +748,7 @@ async fn main() -> ExitCode {
                     let opts = RunOptions {
                         entry,
                         stop: Arc::clone(&stop_bg),
+                        cpu_cap_pct: cfg2.cpu_cap_pct,
                         ..Default::default()
                     };
                     let cancel_clear = Arc::clone(&cancel_bg);
@@ -842,6 +859,7 @@ async fn main() -> ExitCode {
         stop: Arc::clone(&stop),
         verbose: cfg.verbose,
         entry,
+        cpu_cap_pct: cfg.cpu_cap_pct,
     };
     let cancel_handle = Arc::new(AtomicU64::new(backend.cancel_handle()));
 

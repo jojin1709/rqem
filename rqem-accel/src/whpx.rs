@@ -883,10 +883,25 @@ impl HypervisorBackend for WhpxBackend {
             handle: Some(watchdog_thread),
         };
 
+        let cap_pct = opts.cpu_cap_pct.clamp(1, 100);
+        let mut cap_slice_start = std::time::Instant::now();
         loop {
             if opts.stop.load(Ordering::Relaxed) {
                 stats.end_reason = "stopped by request".into();
                 return Ok(stats);
+            }
+            if cap_pct < 100 {
+                let elapsed = cap_slice_start.elapsed();
+                if elapsed >= std::time::Duration::from_millis(10) {
+                    let sleep_ms = ((elapsed.as_secs_f64() * (100 - cap_pct) as f64)
+                        / cap_pct as f64
+                        * 1000.0)
+                        .clamp(0.0, 100.0) as u64;
+                    if sleep_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    }
+                    cap_slice_start = std::time::Instant::now();
+                }
             }
             if let Some(max) = opts.max_exits {
                 if stats.exits >= max {
