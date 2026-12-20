@@ -2,6 +2,11 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.11.0] - 2026-12-20
+
+### Added
+- Deterministic adversarial/fuzz regression tests for QCOW2 header/table mutations (`qcow2_fuzz_random_header_mutations_never_panic`) and VirtIO Block descriptor chains (`virtio_blk_handles_adversarial_descriptor_chains_safely`).
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

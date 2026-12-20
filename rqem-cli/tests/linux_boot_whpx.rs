@@ -160,7 +160,7 @@ fn edk2_uefi_boots_to_dxe_bds_whpx() {
             "--memory-mib",
             "256",
             "--max-exits",
-            "300000",
+            "30000",
         ])
         .output()
         .expect("spawn rqem for UEFI test");

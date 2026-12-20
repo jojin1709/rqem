@@ -1272,4 +1272,51 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn virtio_blk_handles_adversarial_descriptor_chains_safely() {
+        use rqem_core::MmioDevice;
+        let path = std::env::temp_dir().join(format!("rqem-vblk-fuzz-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0xAAu8; 4096]).unwrap();
+        let backend = rqem_block::RawImage::open(&path).unwrap();
+        let mut blk = VirtioBlkPci::new(Box::new(backend), false, "FUZZ");
+        let mut mem = rqem_core::GuestMemory::new(64 * 1024);
+        let mut irq = rqem_core::IrqRouter::default();
+        let mut ctx = rqem_core::BusCtx {
+            irq: &mut irq,
+            mem: &mut mem,
+        };
+
+        // Configure queue 0: desc=0x1000, avail=0x2000, used=0x3000, size=8.
+        blk.mmio_write(0x16, 2, 0, &mut ctx);
+        blk.mmio_write(0x18, 2, 8, &mut ctx);
+        blk.mmio_write(0x20, 8, 0x1000, &mut ctx);
+        blk.mmio_write(0x28, 8, 0x2000, &mut ctx);
+        blk.mmio_write(0x30, 8, 0x3000, &mut ctx);
+        blk.mmio_write(0x1C, 2, 1, &mut ctx);
+
+        // Desc 0: self-looping NEXT chain with huge length (must terminate safely, no OOM/panic).
+        ctx.mem.write_uint(0x1000, 8, 0x4000).unwrap();
+        ctx.mem.write_uint(0x1008, 4, u32::MAX as u64).unwrap();
+        ctx.mem
+            .write_uint(0x100C, 2, VIRTQ_DESC_F_NEXT as u64)
+            .unwrap();
+        ctx.mem.write_uint(0x100E, 2, 0).unwrap();
+
+        // Desc 1: out-of-bounds GPA.
+        ctx.mem
+            .write_uint(0x1010, 8, 0xFFFF_FFFF_FFFF_0000)
+            .unwrap();
+        ctx.mem.write_uint(0x1018, 4, 512).unwrap();
+        ctx.mem.write_uint(0x101C, 2, 0).unwrap();
+        ctx.mem.write_uint(0x101E, 2, 0).unwrap();
+
+        // Submit both heads (0 and 1) and notify.
+        ctx.mem.write_uint(0x2002, 2, 2).unwrap();
+        ctx.mem.write_uint(0x2004, 2, 0).unwrap();
+        ctx.mem.write_uint(0x2006, 2, 1).unwrap();
+        blk.mmio_write(0x1000, 2, 0, &mut ctx);
+
+        let _ = std::fs::remove_file(path);
+    }
 }

@@ -1327,4 +1327,38 @@ mod tests {
         let _ = std::fs::remove_file(p5a);
         let _ = std::fs::remove_file(p5b);
     }
+
+    #[test]
+    fn qcow2_fuzz_random_header_mutations_never_panic() {
+        let base_path = tmp("fuzz_base");
+        let fuzz_path = tmp("fuzz_mut");
+        make_image_with_bits(&base_path, 9, 4096, 4, true);
+        let base = std::fs::read(&base_path).unwrap();
+        let _ = std::fs::remove_file(&base_path);
+
+        // Deterministic xorshift64 PRNG (zero external dependencies).
+        let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..256 {
+            let mut mutated = base.clone();
+            let flips = (next_u64() % 4) + 1;
+            for _ in 0..flips {
+                let idx = (next_u64() as usize) % mutated.len().min(2048);
+                mutated[idx] = next_u64() as u8;
+            }
+            std::fs::write(&fuzz_path, &mutated).unwrap();
+            if let Ok(img) = Qcow2Image::open_readonly(&fuzz_path) {
+                let mut buf = [0u8; 64];
+                let _ = img.read_at(0, &mut buf);
+                let _ = img.read_at(512, &mut buf);
+            }
+        }
+        let _ = std::fs::remove_file(&fuzz_path);
+    }
 }
