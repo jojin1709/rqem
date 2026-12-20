@@ -12,6 +12,8 @@ pub const ACPI_IOAPIC_ADDR: u32 = 0xFEC0_0000;
 pub const ACPI_PM1A_EVT_BLK: u32 = 0x0600;
 pub const ACPI_PM1A_CNT_BLK: u32 = 0x0604;
 pub const ACPI_PM_TMR_BLK: u32 = 0x0608;
+pub const ACPI_COM1_PORT: u64 = 0x03F8;
+pub const ACPI_COM1_GSI: u32 = 4;
 
 const OEM_ID: &[u8; 6] = b"RQEM  ";
 const OEM_TABLE_ID: &[u8; 8] = b"RQEMACPI";
@@ -31,6 +33,7 @@ pub struct AcpiTableOffsets {
     pub dsdt: usize,
     pub fadt: usize,
     pub madt: usize,
+    pub spcr: usize,
     pub rsdt: usize,
     pub xsdt: usize,
 }
@@ -133,6 +136,24 @@ fn push_madt_iso(out: &mut Vec<u8>, source_irq: u8, gsi: u32, flags: u16) {
     out.push(source_irq);
     out.extend_from_slice(&gsi.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
+}
+
+fn build_spcr() -> Vec<u8> {
+    // Microsoft Serial Port Console Redirection Table (80 bytes, rev 2).
+    let mut b = vec![0u8; 80];
+    write_sdt_header(&mut b, b"SPCR", 80, 2);
+    b[36] = 0x00; // Interface Type: full 16550-compatible
+    write_gas(&mut b[40..52], 1, 8, 0, 1, ACPI_COM1_PORT); // System I/O, byte access, 0x3F8
+    b[52] = 0x03; // Interrupt Type: dual-8259 + IOAPIC
+    b[53] = ACPI_COM1_GSI as u8; // IRQ 4
+    b[54..58].copy_from_slice(&ACPI_COM1_GSI.to_le_bytes()); // GSI 4
+    b[58] = 7; // Baud Rate: 115200
+    b[59] = 0; // Parity: none
+    b[60] = 1; // Stop Bits: 1
+    b[61] = 0; // Flow Control: none
+    b[62] = 0; // Terminal Type: VT100
+    b[9] = acpi_checksum(&b);
+    b
 }
 
 fn build_madt() -> Vec<u8> {
@@ -242,6 +263,7 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
     let facs = build_facs();
     let dsdt = build_dsdt();
     let madt = build_madt();
+    let spcr = build_spcr();
 
     let align16 = |v: usize| (v + 15) & !15;
 
@@ -250,10 +272,11 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
     let fadt_off = align16(dsdt_off + dsdt.len());
     let fadt_len = 244usize;
     let madt_off = align16(fadt_off + fadt_len);
-    let rsdt_off = align16(madt_off + madt.len());
-    let rsdt_len = 36 + 2 * 4;
+    let spcr_off = align16(madt_off + madt.len());
+    let rsdt_off = align16(spcr_off + spcr.len());
+    let rsdt_len = 36 + 3 * 4;
     let xsdt_off = align16(rsdt_off + rsdt_len);
-    let xsdt_len = 36 + 2 * 8;
+    let xsdt_len = 36 + 3 * 8;
     let total_len = xsdt_off + xsdt_len;
 
     let offsets = AcpiTableOffsets {
@@ -261,6 +284,7 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         dsdt: dsdt_off,
         fadt: fadt_off,
         madt: madt_off,
+        spcr: spcr_off,
         rsdt: rsdt_off,
         xsdt: xsdt_off,
     };
@@ -274,12 +298,18 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         let fadt = build_fadt(base + facs_off as u64, base + dsdt_off as u64);
         blob[fadt_off..fadt_off + fadt.len()].copy_from_slice(&fadt);
         blob[madt_off..madt_off + madt.len()].copy_from_slice(&madt);
+        blob[spcr_off..spcr_off + spcr.len()].copy_from_slice(&spcr);
         let rsdt = build_rsdt(&[
             (base + fadt_off as u64) as u32,
             (base + madt_off as u64) as u32,
+            (base + spcr_off as u64) as u32,
         ]);
         blob[rsdt_off..rsdt_off + rsdt.len()].copy_from_slice(&rsdt);
-        let xsdt = build_xsdt(&[base + fadt_off as u64, base + madt_off as u64]);
+        let xsdt = build_xsdt(&[
+            base + fadt_off as u64,
+            base + madt_off as u64,
+            base + spcr_off as u64,
+        ]);
         blob[xsdt_off..xsdt_off + xsdt.len()].copy_from_slice(&xsdt);
         blob
     };
@@ -337,7 +367,7 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         fadt_len as u32,
     ));
 
-    // Patch RSDT entries -> FADT, MADT, then RSDT checksum.
+    // Patch RSDT entries -> FADT, MADT, SPCR, then RSDT checksum.
     loader.extend_from_slice(&loader_entry_add_pointer(
         "etc/acpi/tables",
         "etc/acpi/tables",
@@ -350,6 +380,12 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         (rsdt_off + 40) as u32,
         4,
     ));
+    loader.extend_from_slice(&loader_entry_add_pointer(
+        "etc/acpi/tables",
+        "etc/acpi/tables",
+        (rsdt_off + 44) as u32,
+        4,
+    ));
     loader.extend_from_slice(&loader_entry_add_checksum(
         "etc/acpi/tables",
         (rsdt_off + 9) as u32,
@@ -357,7 +393,7 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         rsdt_len as u32,
     ));
 
-    // Patch XSDT entries -> FADT, MADT, then XSDT checksum.
+    // Patch XSDT entries -> FADT, MADT, SPCR, then XSDT checksum.
     loader.extend_from_slice(&loader_entry_add_pointer(
         "etc/acpi/tables",
         "etc/acpi/tables",
@@ -368,6 +404,12 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
         "etc/acpi/tables",
         "etc/acpi/tables",
         (xsdt_off + 44) as u32,
+        8,
+    ));
+    loader.extend_from_slice(&loader_entry_add_pointer(
+        "etc/acpi/tables",
+        "etc/acpi/tables",
+        (xsdt_off + 52) as u32,
         8,
     ));
     loader.extend_from_slice(&loader_entry_add_checksum(
@@ -493,6 +535,20 @@ mod tests {
         assert!(isos.contains(&(0, 2)));
         assert!(isos.contains(&(10, 10)));
         assert!(isos.contains(&(11, 11)));
+
+        // SPCR
+        let spcr_len = u32::from_le_bytes(t[o.spcr + 4..o.spcr + 8].try_into().unwrap()) as usize;
+        assert_eq!(&t[o.spcr..o.spcr + 4], b"SPCR");
+        assert_eq!(spcr_len, 80);
+        assert!(verify_acpi_checksum(&t[o.spcr..o.spcr + spcr_len]));
+        assert_eq!(
+            u64::from_le_bytes(t[o.spcr + 44..o.spcr + 52].try_into().unwrap()),
+            ACPI_COM1_PORT
+        );
+        assert_eq!(
+            u32::from_le_bytes(t[o.spcr + 54..o.spcr + 58].try_into().unwrap()),
+            ACPI_COM1_GSI
+        );
 
         // RSDT & XSDT
         let rsdt_len = u32::from_le_bytes(t[o.rsdt + 4..o.rsdt + 8].try_into().unwrap()) as usize;

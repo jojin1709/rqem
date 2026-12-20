@@ -2,6 +2,12 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.8.0] - 2026-12-20
+
+### Added
+- ACPI `SPCR` table (`rqem-core/src/acpi.rs`) describing COM1 (`0x3F8`, GSI `4`, 115200 8N1) for automatic serial console redirection in UEFI/ACPI guests.
+- Optional writable UEFI NVRAM support (`--uefi-vars <path>`) mapped directly below UEFI `CODE` flash and persisted back to disk on VM exit.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

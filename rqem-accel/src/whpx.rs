@@ -478,6 +478,23 @@ impl WhpxBackend {
                 )
             })?;
         }
+        if let Some(vars) = &machine.uefi_vars {
+            unsafe {
+                WHvMapGpaRange(
+                    self.partition,
+                    vars.data.as_ptr() as *const c_void,
+                    vars.base_gpa,
+                    vars.data.size(),
+                    WHV_MAP_GPA_RANGE_FLAGS(1 | 2), // Read|Write
+                )
+            }
+            .map_err(|e| {
+                format!(
+                    "WHvMapGpaRange(UEFI vars @ {:#x}) failed: {e:?}",
+                    vars.base_gpa
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -732,6 +749,7 @@ impl HypervisorBackend for WhpxBackend {
             ram_size: u64,
             bios_alias: Option<(u64, u64)>,
             uefi_flash: Option<(u64, u64)>,
+            uefi_vars: Option<(u64, u64)>,
         }
         impl Drop for GpaMapGuard {
             fn drop(&mut self) {
@@ -740,6 +758,9 @@ impl HypervisorBackend for WhpxBackend {
                     let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
                 }
                 if let Some((gpa, len)) = self.uefi_flash {
+                    let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
+                }
+                if let Some((gpa, len)) = self.uefi_vars {
                     let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
                 }
             }
@@ -758,6 +779,10 @@ impl HypervisorBackend for WhpxBackend {
             }),
             uefi_flash: machine
                 .uefi_flash
+                .as_ref()
+                .map(|f| (f.base_gpa, f.data.size())),
+            uefi_vars: machine
+                .uefi_vars
                 .as_ref()
                 .map(|f| (f.base_gpa, f.data.size())),
         };

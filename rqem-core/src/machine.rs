@@ -28,6 +28,8 @@ pub struct Machine {
     pub bios_alias: Option<(u64, u64, u64)>,
     /// UEFI firmware flash (`CODE`) mapped directly below 4 GiB.
     pub uefi_flash: Option<FlashRegion>,
+    /// Optional writable UEFI NVRAM (`VARS`) mapped directly below `uefi_flash`.
+    pub uefi_vars: Option<FlashRegion>,
     /// Guest-physical holes carved out of RAM (e.g. legacy VGA window
     /// `0xA0000..0xC0000`): accesses route to MMIO regions instead of RAM.
     /// The WHPX backend also unmaps these pages so accesses exit.
@@ -43,6 +45,7 @@ impl Machine {
             mmio_regions: Vec::new(),
             bios_alias: None,
             uefi_flash: None,
+            uefi_vars: None,
             memory_holes: Vec::new(),
         }
     }
@@ -114,6 +117,27 @@ impl Machine {
         Ok(base_gpa)
     }
 
+    /// Load a writable UEFI NVRAM (`VARS`) image directly below `uefi_flash`.
+    /// Must be called after [`Self::load_uefi_code`].
+    pub fn load_uefi_vars(&mut self, image: &[u8]) -> CoreResult<u64> {
+        const MAX_UEFI_VARS: usize = 16 * 1024 * 1024;
+        if image.is_empty() || image.len() > MAX_UEFI_VARS || !image.len().is_multiple_of(4096) {
+            return Err(CoreError::FirmwareTooLarge { len: image.len() });
+        }
+        let code_base = self
+            .uefi_flash
+            .as_ref()
+            .map(|f| f.base_gpa)
+            .unwrap_or(0x1_0000_0000);
+        let base_gpa = code_base
+            .checked_sub(image.len() as u64)
+            .ok_or(CoreError::FirmwareTooLarge { len: image.len() })?;
+        let mut data = GuestMemory::new(image.len());
+        data.write_bytes(0, image)?;
+        self.uefi_vars = Some(FlashRegion { base_gpa, data });
+        Ok(base_gpa)
+    }
+
     /// PIO read. Unclaimed ports read as all-ones (real bus behaviour).
     pub fn pio_read(&mut self, port: u16, size: u8) -> u64 {
         let end = port as u32 + size as u32;
@@ -165,6 +189,11 @@ impl Machine {
                     .unwrap_or(0);
             }
         }
+        if let Some(vars) = &self.uefi_vars {
+            if gpa >= vars.base_gpa && end <= vars.base_gpa + vars.data.size() {
+                return vars.data.read_uint(gpa - vars.base_gpa, size).unwrap_or(0);
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -192,6 +221,14 @@ impl Machine {
                 return true;
             }
         }
+        if let Some(vars) = &mut self.uefi_vars {
+            if gpa >= vars.base_gpa && end <= vars.base_gpa + vars.data.size() {
+                return vars
+                    .data
+                    .write_uint(gpa - vars.base_gpa, size, value)
+                    .is_ok();
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -215,6 +252,11 @@ impl Machine {
         };
         if let Some(flash) = &self.uefi_flash {
             if gpa >= flash.base_gpa && end <= flash.base_gpa + flash.data.size() {
+                return true;
+            }
+        }
+        if let Some(vars) = &self.uefi_vars {
+            if gpa >= vars.base_gpa && end <= vars.base_gpa + vars.data.size() {
                 return true;
             }
         }
@@ -264,5 +306,18 @@ mod tests {
         // Read-only flash ignores writes cleanly without faulting.
         assert!(m.mmio_write(base, 4, 0xDEAD_BEEF));
         assert_eq!(m.mmio_read(base, 4), 0x1234_5678);
+    }
+
+    #[test]
+    fn load_uefi_vars_maps_below_code_and_is_writable() {
+        let mut m = Machine::new(2 * 1024 * 1024);
+        let code = vec![0x90u8; 64 * 1024];
+        let code_base = m.load_uefi_code(&code).unwrap();
+        let vars = vec![0xFFu8; 16 * 1024];
+        let vars_base = m.load_uefi_vars(&vars).unwrap();
+        assert_eq!(vars_base, code_base - 16 * 1024);
+        assert!(m.is_mapped(vars_base, 4));
+        assert!(m.mmio_write(vars_base, 4, 0xCAFE_BABE));
+        assert_eq!(m.mmio_read(vars_base, 4), 0xCAFE_BABE);
     }
 }

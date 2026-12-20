@@ -36,6 +36,7 @@ OPTIONS:
                          Loaded at the top of the 1 MiB window, reset at F000:FFF0.
     --uefi               Boot with UEFI firmware (default: firmware/edk2-x86_64-code.fd).
     --uefi-code <path>   Custom UEFI CODE flash image (mapped below 4 GiB).
+    --uefi-vars <path>   Writable UEFI VARS NVRAM image (mapped below CODE, saved on exit).
     --disk <path>        Disk image (raw or qcow2): virtio-blk PCI device.
     --cdrom <path>       CD-ROM ISO image: read-only virtio-blk PCI device.
     --kernel <path>      Linux bzImage: direct protected-mode boot (protocol >= 2.06),
@@ -61,6 +62,7 @@ pub struct RunConfig {
     pub bios: Option<PathBuf>,
     pub uefi: bool,
     pub uefi_code: Option<PathBuf>,
+    pub uefi_vars: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub kernel: Option<PathBuf>,
@@ -91,6 +93,7 @@ impl Default for RunConfig {
             bios: None,
             uefi: false,
             uefi_code: None,
+            uefi_vars: None,
             disk: None,
             cdrom: None,
             kernel: None,
@@ -125,6 +128,10 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
             "--uefi-code" => {
                 cfg.uefi = true;
                 cfg.uefi_code = Some(PathBuf::from(take_value(&mut i, "--uefi-code")?));
+            }
+            "--uefi-vars" => {
+                cfg.uefi = true;
+                cfg.uefi_vars = Some(PathBuf::from(take_value(&mut i, "--uefi-vars")?));
             }
             "--disk" => cfg.disk = Some(PathBuf::from(take_value(&mut i, "--disk")?)),
             "--cdrom" => cfg.cdrom = Some(PathBuf::from(take_value(&mut i, "--cdrom")?)),
@@ -164,6 +171,21 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
         i += 1;
     }
     Ok(cfg)
+}
+
+fn save_uefi_vars(machine: &rqem_core::Machine, path: Option<&std::path::Path>) {
+    let (Some(vars), Some(path)) = (&machine.uefi_vars, path) else {
+        return;
+    };
+    let mut buf = vec![0u8; vars.data.size() as usize];
+    if vars.data.read_bytes(0, &mut buf).is_ok() {
+        if let Err(e) = std::fs::write(path, &buf) {
+            eprintln!(
+                "[rqem] warning: failed to save UEFI vars to {}: {e}",
+                path.display()
+            );
+        }
+    }
 }
 
 fn default_firmware_path(filename: &str) -> Option<PathBuf> {
@@ -442,6 +464,18 @@ fn build_machine(
                 uefi_path.display(),
                 image.len(),
             );
+            if let Some(vars_path) = &cfg.uefi_vars {
+                let vars_image = std::fs::read(vars_path)
+                    .map_err(|e| format!("cannot read UEFI vars {}: {e}", vars_path.display()))?;
+                let vgpa = machine
+                    .load_uefi_vars(&vars_image)
+                    .map_err(|e| format!("loading UEFI vars {}: {e}", vars_path.display()))?;
+                eprintln!(
+                    "[rqem] loaded UEFI vars {} ({} bytes) at GPA {vgpa:#x}..{gpa:#x}",
+                    vars_path.display(),
+                    vars_image.len(),
+                );
+            }
             rqem_core::EntryPoint::BiosReset
         } else {
             let bios_path = match &cfg.bios {
@@ -758,7 +792,9 @@ async fn main() -> ExitCode {
             }
             let _clear = ClearOnDrop(cancel_clear);
             let mut machine = machine;
-            backend.run(&mut machine, &opts)
+            let res = backend.run(&mut machine, &opts);
+            save_uefi_vars(&machine, cfg.uefi_vars.as_deref());
+            res
         });
         eprintln!("[rqem] GUI mode (close the window to quit, --nographic for headless)");
         rqem_ui::run_gui(gui, rqem_ui::GuiMode::Direct);
@@ -820,7 +856,9 @@ async fn main() -> ExitCode {
         }
         let _clear = ClearOnDrop(cancel_clear);
         let mut machine = machine;
-        backend.run(&mut machine, &opts)
+        let res = backend.run(&mut machine, &opts);
+        save_uefi_vars(&machine, cfg.uefi_vars.as_deref());
+        res
     })
     .await;
 
