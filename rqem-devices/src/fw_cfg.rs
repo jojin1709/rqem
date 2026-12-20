@@ -18,6 +18,9 @@ const FW_CFG_BOOT_MENU: u16 = 0x000F;
 const FW_CFG_MAX_CPUS: u16 = 0x0010;
 const FW_CFG_FILE_DIR: u16 = 0x0019;
 const FW_CFG_ETC_E820: u16 = 0x0020;
+const FW_CFG_ETC_ACPI_RSDP: u16 = 0x0021;
+const FW_CFG_ETC_ACPI_TABLES: u16 = 0x0022;
+const FW_CFG_ETC_TABLE_LOADER: u16 = 0x0023;
 
 const DMA_CTL_ERROR: u32 = 0x01;
 const DMA_CTL_READ: u32 = 0x02;
@@ -53,19 +56,32 @@ impl FwCfg {
         e820_bytes.extend_from_slice(&0u64.to_le_bytes());
         e820_bytes.extend_from_slice(&below_4g.to_le_bytes());
         e820_bytes.extend_from_slice(&1u32.to_le_bytes());
-        let e820_len = e820_bytes.len() as u32;
-        items.insert(FW_CFG_ETC_E820, e820_bytes);
+
+        let acpi = rqem_core::acpi::build_fw_cfg_acpi();
+        let files: &[(u16, &str, Vec<u8>)] = &[
+            (FW_CFG_ETC_E820, "etc/e820", e820_bytes),
+            (FW_CFG_ETC_ACPI_RSDP, "etc/acpi/rsdp", acpi.rsdp),
+            (FW_CFG_ETC_ACPI_TABLES, "etc/acpi/tables", acpi.tables),
+            (
+                FW_CFG_ETC_TABLE_LOADER,
+                "etc/table-loader",
+                acpi.table_loader,
+            ),
+        ];
 
         // Build FW_CFG_FILE_DIR: u32 count (BE) + 64-byte file entries.
-        let mut dir = Vec::with_capacity(4 + 64);
-        dir.extend_from_slice(&1u32.to_be_bytes());
-        dir.extend_from_slice(&e820_len.to_be_bytes());
-        dir.extend_from_slice(&FW_CFG_ETC_E820.to_be_bytes());
-        dir.extend_from_slice(&0u16.to_be_bytes());
-        let mut name = [0u8; 56];
-        let src = b"etc/e820";
-        name[..src.len()].copy_from_slice(src);
-        dir.extend_from_slice(&name);
+        let mut dir = Vec::with_capacity(4 + files.len() * 64);
+        dir.extend_from_slice(&(files.len() as u32).to_be_bytes());
+        for (sel, fname, data) in files {
+            dir.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            dir.extend_from_slice(&sel.to_be_bytes());
+            dir.extend_from_slice(&0u16.to_be_bytes());
+            let mut name = [0u8; 56];
+            let src = fname.as_bytes();
+            name[..src.len()].copy_from_slice(src);
+            dir.extend_from_slice(&name);
+            items.insert(*sel, data.clone());
+        }
         items.insert(FW_CFG_FILE_DIR, dir);
 
         Self {

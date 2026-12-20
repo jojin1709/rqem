@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "rqem-accel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rqem-core",
  "rqem-tcg",
@@ -2399,11 +2399,11 @@ dependencies = [
 
 [[package]]
 name = "rqem-block"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "rqem-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rqem-accel",
  "rqem-block",
@@ -2419,11 +2419,11 @@ dependencies = [
 
 [[package]]
 name = "rqem-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "rqem-devices"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cpal",
  "rqem-block",
@@ -2433,14 +2433,14 @@ dependencies = [
 
 [[package]]
 name = "rqem-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "rqem-tcg"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "rqem-core",
  "rqem-devices",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "rqem-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "eframe",
  "rfd",

@@ -256,6 +256,9 @@ impl PioDevice for Pit8253 {
         if let Some(deadline) = st.ch0.deadline {
             let now = Instant::now();
             if now >= deadline {
+                // Pulse IRQ0 (low -> high) so edge-triggered IOAPIC (GSI 2) sees
+                // a fresh rising edge on every PIT tick.
+                ctx.irq.lower(0);
                 ctx.irq.raise(0);
                 let n = if st.ch0.count == 0 {
                     65536

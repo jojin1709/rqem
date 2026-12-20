@@ -374,3 +374,91 @@ fn edk2_uefi_executes_bootx64_from_virtio_blk_whpx() {
         "EDK II did not execute BOOTX64.EFI from virtio-blk"
     );
 }
+
+#[test]
+#[ignore = "requires RQEM_LINUX_KERNEL and RQEM_LINUX_INITRD plus Windows WHPX"]
+fn alpine_linux_discovers_acpi_and_uses_ioapic_whpx() {
+    let kernel =
+        std::env::var("RQEM_LINUX_KERNEL").expect("set RQEM_LINUX_KERNEL to a x86_64 bzImage path");
+    let initrd =
+        std::env::var("RQEM_LINUX_INITRD").expect("set RQEM_LINUX_INITRD to an initramfs path");
+
+    let exe = env!("CARGO_BIN_EXE_rqem");
+    let mut child = Command::new(exe)
+        .args([
+            "run",
+            "--nographic",
+            "--accel",
+            "whpx",
+            "--memory-mib",
+            "512",
+            "--kernel",
+            &kernel,
+            "--initrd",
+            &initrd,
+            "--append",
+            "console=ttyS0 rdinit=/bin/sh",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("failed to spawn rqem");
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let mut saw_acpi_madt = false;
+    let mut saw_ioapic = false;
+    let mut saw_init = false;
+    let mut saw_ioapic_irq = false;
+
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if line.contains("ACPI: APIC") || line.contains("ACPI: LAPIC") {
+                    saw_acpi_madt = true;
+                }
+                if line.contains("IOAPIC[0]") {
+                    saw_ioapic = true;
+                }
+                if !saw_init && line.contains("Run /bin/sh as init process") {
+                    saw_init = true;
+                    std::thread::sleep(Duration::from_millis(500));
+                    writeln!(
+                        stdin,
+                        "/bin/busybox mkdir -p /proc && /bin/busybox mount -t proc proc /proc && /bin/busybox cat /proc/interrupts; echo RQEM_IOAPIC_DONE"
+                    )
+                    .expect("write to guest stdin");
+                    stdin.flush().expect("flush guest stdin");
+                } else if saw_init && line.contains("IO-APIC") {
+                    saw_ioapic_irq = true;
+                } else if saw_init && line.trim() == "RQEM_IOAPIC_DONE" {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(saw_acpi_madt, "Linux did not discover ACPI MADT");
+    assert!(saw_ioapic, "Linux did not detect IOAPIC[0]");
+    assert!(saw_init, "guest never reached /bin/sh init");
+    assert!(
+        saw_ioapic_irq,
+        "/proc/interrupts did not show IO-APIC routed interrupts"
+    );
+}
