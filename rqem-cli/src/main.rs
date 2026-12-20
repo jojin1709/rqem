@@ -680,6 +680,10 @@ async fn main() -> ExitCode {
                     memory_mib: vm.memory_mib,
                     net: if vm.net { "user".into() } else { "none".into() },
                     audio: vm.audio,
+                    accel: vm.accel,
+                    uefi: vm.uefi,
+                    uefi_vars: vm.uefi_vars,
+                    verbose: vm.verbose,
                     ..Default::default()
                 };
                 let built = build_machine(&cfg2, &gui_waiter, &stop_bg).and_then(|bm| {

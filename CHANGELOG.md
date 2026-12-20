@@ -2,6 +2,14 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.12.0] - 2026-12-20
+
+### Changed
+- Removed the 3 hardcoded placeholder VM presets (`Linux Workstation`, `Custom ISO Boot`, `Quick BIOS Session`); the launcher now starts with 1 clean `Default VM` plus `+ New VM` and `Remove Selected VM`.
+- Replaced the tiny static `Settings` popup with a centered workstation **Settings** modal wired to real VM launch options: VM Name, Acceleration (`auto`/`whpx`/`tcg`), Firmware (`SeaBIOS`/`UEFI`), writable UEFI NVRAM (`VARS`) picker, Memory (`512`/`1024`/`2048`/`4096` MB), Networking (`VirtIO-Net + SLIRP NAT`), Audio (`Intel AC97`), Verbose logging, and an **Updates** checker (GitHub Releases API + download link).
+- Redesigned the centered **About RQEM** modal with the real workspace version (`env!("CARGO_PKG_VERSION")`), capability summary, and links to GitHub, Website, Releases, and Update Check.
+- Fixed header and About dialogs showing stale hardcoded `v0.1.0` instead of the current version.
+
 ## [0.11.0] - 2026-12-20
 
 ### Added

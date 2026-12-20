@@ -26,6 +26,12 @@ pub struct GuiResources {
     pub ps2: Ps2Handle,
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const RELEASES_URL: &str = "https://github.com/jojin1709/rqem/releases/latest";
+const REPO_URL: &str = "https://github.com/jojin1709/rqem";
+const WEBSITE_URL: &str = "https://jojin1709.github.io/rqem/";
+const RELEASES_API_URL: &str = "https://api.github.com/repos/jojin1709/rqem/releases/latest";
+
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub disk: Option<PathBuf>,
@@ -33,6 +39,10 @@ pub struct VmConfig {
     pub memory_mib: u64,
     pub net: bool,
     pub audio: bool,
+    pub accel: String,
+    pub uefi: bool,
+    pub uefi_vars: Option<PathBuf>,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +50,8 @@ pub struct LauncherDefaults {
     pub memory_mib: u64,
     pub net: bool,
     pub audio: bool,
+    pub accel: String,
+    pub uefi: bool,
 }
 
 impl Default for LauncherDefaults {
@@ -48,6 +60,8 @@ impl Default for LauncherDefaults {
             memory_mib: 1024,
             net: true,
             audio: true,
+            accel: "auto".to_string(),
+            uefi: false,
         }
     }
 }
@@ -71,6 +85,10 @@ struct VmProfile {
     memory_mib: u64,
     net: bool,
     audio: bool,
+    accel: String,
+    uefi: bool,
+    uefi_vars: Option<PathBuf>,
+    verbose: bool,
 }
 
 impl VmProfile {
@@ -81,6 +99,10 @@ impl VmProfile {
             memory_mib: self.memory_mib,
             net: self.net,
             audio: self.audio,
+            accel: self.accel.clone(),
+            uefi: self.uefi,
+            uefi_vars: self.uefi_vars.clone(),
+            verbose: self.verbose,
         }
     }
 
@@ -146,6 +168,54 @@ fn apply_workstation_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[derive(Debug, Clone)]
+enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available { tag: String, url: String },
+    Error(String),
+}
+
+fn parse_version_tuple(s: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split(['.', '-', '+']);
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next()?.parse().ok()?;
+    let pat = parts.next().unwrap_or("0").parse().ok()?;
+    Some((maj, min, pat))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_version_tuple(latest), parse_version_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = json[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 struct RqemApp {
     res: GuiResources,
     direct_only: bool,
@@ -157,6 +227,8 @@ struct RqemApp {
     power: PowerState,
     show_settings: bool,
     show_about: bool,
+    update_status: UpdateStatus,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
     fb_texture: Option<TextureHandle>,
     logo_texture: Option<TextureHandle>,
     last_fb_render: Instant,
@@ -181,11 +253,17 @@ impl RqemApp {
                     memory_mib: 1024,
                     net: true,
                     audio: true,
+                    accel: "auto".to_string(),
+                    uefi: false,
+                    uefi_vars: None,
+                    verbose: false,
                 }],
                 selected: 0,
                 power: PowerState::Running,
                 show_settings: false,
                 show_about: false,
+                update_status: UpdateStatus::Idle,
+                update_rx: None,
                 fb_texture: None,
                 logo_texture: None,
                 last_fb_render: Instant::now(),
@@ -203,39 +281,25 @@ impl RqemApp {
                 tx: Some(tx),
                 stop_vm: Some(stop_vm),
                 accel_label,
-                profiles: vec![
-                    VmProfile {
-                        name: "Linux Workstation".to_string(),
-                        badge: "LNX",
-                        disk: None,
-                        cdrom: None,
-                        memory_mib: defaults.memory_mib,
-                        net: defaults.net,
-                        audio: defaults.audio,
-                    },
-                    VmProfile {
-                        name: "Custom ISO Boot".to_string(),
-                        badge: "ISO",
-                        disk: None,
-                        cdrom: None,
-                        memory_mib: 2048,
-                        net: true,
-                        audio: true,
-                    },
-                    VmProfile {
-                        name: "Quick BIOS Session".to_string(),
-                        badge: "BIOS",
-                        disk: None,
-                        cdrom: None,
-                        memory_mib: 512,
-                        net: false,
-                        audio: false,
-                    },
-                ],
+                profiles: vec![VmProfile {
+                    name: "Default VM".to_string(),
+                    badge: "VM",
+                    disk: None,
+                    cdrom: None,
+                    memory_mib: defaults.memory_mib,
+                    net: defaults.net,
+                    audio: defaults.audio,
+                    accel: defaults.accel,
+                    uefi: defaults.uefi,
+                    uefi_vars: None,
+                    verbose: false,
+                }],
                 selected: 0,
                 power: PowerState::PoweredOff,
                 show_settings: false,
                 show_about: false,
+                update_status: UpdateStatus::Idle,
+                update_rx: None,
                 fb_texture: None,
                 logo_texture: None,
                 last_fb_render: Instant::now(),
@@ -243,6 +307,43 @@ impl RqemApp {
                 mouse_buttons: 0,
             },
         }
+    }
+
+    fn start_update_check(&mut self) {
+        self.update_status = UpdateStatus::Checking;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = std::process::Command::new("curl.exe")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "8",
+                    "-H",
+                    "User-Agent: rqem-updater",
+                    RELEASES_API_URL,
+                ])
+                .output();
+            let status = match result {
+                Ok(out) if out.status.success() => {
+                    let body = String::from_utf8_lossy(&out.stdout);
+                    if let Some(tag) = extract_json_string(&body, "tag_name") {
+                        let url = extract_json_string(&body, "html_url")
+                            .unwrap_or_else(|| RELEASES_URL.to_string());
+                        if is_newer_version(&tag, APP_VERSION) {
+                            UpdateStatus::Available { tag, url }
+                        } else {
+                            UpdateStatus::UpToDate(tag)
+                        }
+                    } else {
+                        UpdateStatus::Error("unexpected response from GitHub".into())
+                    }
+                }
+                Ok(out) => UpdateStatus::Error(format!("curl exited with {}", out.status)),
+                Err(e) => UpdateStatus::Error(format!("could not run curl: {e}")),
+            };
+            let _ = tx.send(status);
+        });
     }
 
     fn ensure_logo(&mut self, ctx: &egui::Context) {
@@ -470,13 +571,17 @@ impl eframe::App for RqemApp {
                     {
                         let idx = self.profiles.len() + 1;
                         self.profiles.push(VmProfile {
-                            name: format!("Custom VM {idx}"),
+                            name: format!("VM {idx}"),
                             badge: "VM",
                             disk: None,
                             cdrom: None,
                             memory_mib: 1024,
                             net: true,
                             audio: true,
+                            accel: "auto".to_string(),
+                            uefi: false,
+                            uefi_vars: None,
+                            verbose: false,
                         });
                         self.selected = self.profiles.len() - 1;
                     }
@@ -491,9 +596,11 @@ impl eframe::App for RqemApp {
                     }
                     if ui.add(egui::Button::new("Settings").frame(false)).clicked() {
                         self.show_settings = true;
+                        self.show_about = false;
                     }
                     if ui.add(egui::Button::new("About").frame(false)).clicked() {
                         self.show_about = true;
+                        self.show_settings = false;
                     }
 
                     ui.separator();
@@ -641,11 +748,25 @@ impl eframe::App for RqemApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let count_txt = if self.profiles.len() == 1 {
+                        "1 VM".to_string()
+                    } else {
+                        format!("{} VMs", self.profiles.len())
+                    };
                     ui.label(
-                        RichText::new(format!("{} VMs available", self.profiles.len()))
+                        RichText::new(count_txt)
                             .size(11.5)
                             .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
                     );
+                    if self.profiles.len() > 1 && self.power == PowerState::PoweredOff {
+                        ui.add_space(4.0);
+                        if ui.small_button("Remove Selected VM").clicked() {
+                            self.profiles.remove(self.selected);
+                            if self.selected >= self.profiles.len() {
+                                self.selected = self.profiles.len() - 1;
+                            }
+                        }
+                    }
                 });
             });
 
@@ -668,7 +789,7 @@ impl eframe::App for RqemApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "RQEM · Rust Quick Emulator v0.1.0 · {}",
+                                "RQEM · Rust Quick Emulator v{APP_VERSION} · {}",
                                 self.accel_label
                             ))
                             .size(12.5)
@@ -942,50 +1063,264 @@ impl eframe::App for RqemApp {
                     });
             });
 
-        // Settings Modal
+        // Poll background update check result if running.
+        if let Some(rx) = &self.update_rx {
+            if let Ok(status) = rx.try_recv() {
+                self.update_status = status;
+                self.update_rx = None;
+            }
+        }
+
+        // Settings Modal (centered, full controls + updater)
         if self.show_settings {
             let mut open = self.show_settings;
+            let locked = self.power == PowerState::Running;
+            let mut check_updates_clicked = false;
             egui::Window::new("Settings")
                 .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(480.0, 380.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("Acceleration Backend: {}", self.accel_label));
-                    ui.label("SLIRP Guest IP: 10.0.2.15 (Gateway 10.0.2.2, DNS 10.0.2.3)");
-                    ui.label("Audio Output: cpal / WASAPI (Null-sink fallback)");
-                    ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        self.show_settings = false;
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Virtual Machine").strong().size(14.0));
+                    ui.separator();
+                    let p = &mut self.profiles[self.selected];
+                    egui::Grid::new("settings_vm_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("VM Name");
+                            ui.add_enabled(
+                                !locked,
+                                egui::TextEdit::singleline(&mut p.name).desired_width(240.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Acceleration");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                egui::ComboBox::from_id_salt("accel_combo")
+                                    .selected_text(match p.accel.as_str() {
+                                        "whpx" => "WHPX (Hardware)",
+                                        "tcg" => "TCG (Software)",
+                                        _ => "Auto (Prefer WHPX)",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut p.accel,
+                                            "auto".into(),
+                                            "Auto (Prefer WHPX)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut p.accel,
+                                            "whpx".into(),
+                                            "WHPX (Hardware)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut p.accel,
+                                            "tcg".into(),
+                                            "TCG (Software)",
+                                        );
+                                    });
+                            });
+                            ui.end_row();
+
+                            ui.label("Firmware");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut p.uefi, false, "SeaBIOS");
+                                    ui.selectable_value(&mut p.uefi, true, "UEFI (EDK II)");
+                                });
+                            });
+                            ui.end_row();
+
+                            if p.uefi {
+                                ui.label("UEFI NVRAM (VARS)");
+                                ui.add_enabled_ui(!locked, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(basename(&p.uefi_vars, "Volatile (RAM)"));
+                                        if ui.button("Browse...").clicked() {
+                                            if let Some(f) = rfd::FileDialog::new()
+                                                .add_filter("UEFI Vars", &["fd", "bin", "vars"])
+                                                .pick_file()
+                                            {
+                                                p.uefi_vars = Some(f);
+                                            }
+                                        }
+                                        if p.uefi_vars.is_some() && ui.button("Clear").clicked() {
+                                            p.uefi_vars = None;
+                                        }
+                                    });
+                                });
+                                ui.end_row();
+                            }
+
+                            ui.label("Memory");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.horizontal(|ui| {
+                                    for mb in [512u64, 1024, 2048, 4096] {
+                                        ui.selectable_value(
+                                            &mut p.memory_mib,
+                                            mb,
+                                            format!("{mb} MB"),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.end_row();
+
+                            ui.label("Network (SLIRP NAT)");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.checkbox(
+                                    &mut p.net,
+                                    "VirtIO-Net (10.0.2.15, GW 10.0.2.2, DNS 10.0.2.3)",
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("Audio (AC97)");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.checkbox(&mut p.audio, "Intel AC97 (cpal / WASAPI)");
+                            });
+                            ui.end_row();
+
+                            ui.label("Diagnostics");
+                            ui.add_enabled_ui(!locked, |ui| {
+                                ui.checkbox(&mut p.verbose, "Verbose VM exit logging");
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Updates").strong().size(14.0));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Current version: v{APP_VERSION}"));
+                        if ui
+                            .add_enabled(
+                                !matches!(self.update_status, UpdateStatus::Checking),
+                                egui::Button::new("Check for Updates"),
+                            )
+                            .clicked()
+                        {
+                            check_updates_clicked = true;
+                        }
+                        if ui.button("Open Releases").clicked() {
+                            open_url(RELEASES_URL);
+                        }
+                    });
+                    match &self.update_status {
+                        UpdateStatus::Idle => {}
+                        UpdateStatus::Checking => {
+                            ui.label("Checking GitHub Releases...");
+                        }
+                        UpdateStatus::UpToDate(v) => {
+                            ui.colored_label(
+                                Color32::from_rgb(0x3F, 0xB9, 0x50),
+                                format!("You are up to date (latest: {v})."),
+                            );
+                        }
+                        UpdateStatus::Available { tag, url } => {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                                    format!("New release available: {tag}"),
+                                );
+                                if ui.button("Download Update").clicked() {
+                                    open_url(url);
+                                }
+                            });
+                        }
+                        UpdateStatus::Error(e) => {
+                            ui.colored_label(
+                                Color32::from_rgb(0xF8, 0x71, 0x71),
+                                format!("Update check failed: {e}"),
+                            );
+                        }
                     }
+
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_settings = false;
+                        }
+                    });
                 });
+            if check_updates_clicked {
+                self.start_update_check();
+            }
             if !open {
                 self.show_settings = false;
             }
         }
 
-        // About Modal
+        // About Modal (centered, real version, links & update trigger)
         if self.show_about {
             let mut open = self.show_about;
+            let mut check_updates_clicked = false;
             egui::Window::new("About RQEM")
                 .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(430.0, 250.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(logo) = &self.logo_texture {
-                            ui.image((logo.id(), Vec2::new(48.0, 48.0)));
+                            ui.image((logo.id(), Vec2::new(56.0, 56.0)));
                         }
+                        ui.add_space(8.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("RQEM — Rust Quick Emulator").strong());
-                            ui.label("Version 0.1.0 · Pure Rust x86_64 VMM");
+                            ui.label(
+                                RichText::new("RQEM — Rust Quick Emulator")
+                                    .strong()
+                                    .size(16.0),
+                            );
+                            ui.label(format!("Version {APP_VERSION} · Pure Rust x86_64 VMM"));
+                            ui.label(format!("Acceleration: {}", self.accel_label));
                             ui.label("Developed by Jojin John · GPL-2.0-or-later");
                         });
                     });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "WHPX & TCG · SeaBIOS & EDK II UEFI · ACPI & IOAPIC\n\
+                             VirtIO Blk/Net · QCOW2 (COW, backing files) & Raw\n\
+                             Pure-Rust SLIRP NAT · Intel AC97 Audio",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xB0, 0xB8, 0xC4)),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("GitHub").clicked() {
+                            open_url(REPO_URL);
+                        }
+                        if ui.button("Website").clicked() {
+                            open_url(WEBSITE_URL);
+                        }
+                        if ui.button("Releases").clicked() {
+                            open_url(RELEASES_URL);
+                        }
+                        if ui.button("Check Updates").clicked() {
+                            check_updates_clicked = true;
+                            self.show_about = false;
+                            self.show_settings = true;
+                        }
+                    });
                     ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        self.show_about = false;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_about = false;
+                        }
+                    });
                 });
+            if check_updates_clicked {
+                self.start_update_check();
+            }
             if !open {
                 self.show_about = false;
             }
@@ -1130,11 +1465,34 @@ mod tests {
             memory_mib: 2048,
             net: true,
             audio: false,
+            accel: "whpx".into(),
+            uefi: true,
+            uefi_vars: Some(PathBuf::from("vars.fd")),
+            verbose: true,
         };
         let cfg = p.to_config();
         assert_eq!(cfg.memory_mib, 2048);
         assert!(cfg.net);
         assert!(!cfg.audio);
+        assert_eq!(cfg.accel, "whpx");
+        assert!(cfg.uefi);
+        assert_eq!(cfg.uefi_vars, Some(PathBuf::from("vars.fd")));
+        assert!(cfg.verbose);
         assert_eq!(cfg.disk, Some(PathBuf::from("a.qcow2")));
+    }
+
+    #[test]
+    fn update_version_comparison() {
+        assert!(is_newer_version("v0.12.0", "0.11.0"));
+        assert!(is_newer_version("1.0.0", "0.11.0"));
+        assert!(!is_newer_version("v0.11.0", "0.11.0"));
+        assert!(!is_newer_version("v0.10.0", "0.11.0"));
+        assert_eq!(
+            extract_json_string(
+                r#"{"tag_name": "v0.12.0", "html_url": "https://example.com"}"#,
+                "tag_name"
+            ),
+            Some("v0.12.0".to_string())
+        );
     }
 }
