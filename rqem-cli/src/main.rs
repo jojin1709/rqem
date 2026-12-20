@@ -346,6 +346,15 @@ fn build_machine(
         rqem_devices::pci::PCI_MMIO_APERTURE_SIZE,
         Box::new(rqem_devices::PciMmioRouter::new(Arc::clone(&pci_bus))),
     );
+    // Upper 32-bit PCI MMIO window above ECAM (0xF000_0000..0xFEC0_0000):
+    // SeaBIOS allocates PCI BARs downward from 0xFEC0_0000 (e.g. 0xFD00_0000,
+    // 0xFE00_0000, 0xFE01_0000). Without this window, all VirtIO/VGA MMIO
+    // reads returned 0 ("modern device without virtio_1 feature bit").
+    machine.register_mmio(
+        0xF000_0000,
+        0x0EC0_0000,
+        Box::new(rqem_devices::PciMmioRouter::new(Arc::clone(&pci_bus))),
+    );
     // 64-bit PCI MMIO window used by EDK II PciBusDxe for mem64 BARs (VGA/VirtIO).
     machine.register_mmio(
         0x8_0000_0000,
