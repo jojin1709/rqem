@@ -145,12 +145,19 @@ impl Default for LauncherDefaults {
     }
 }
 
+pub enum VmEvent {
+    Running,
+    Stopped,
+    Error(String),
+}
+
 pub enum GuiMode {
     Direct,
     Launcher {
         defaults: LauncherDefaults,
         tx: Sender<VmConfig>,
         stop_vm: Arc<AtomicBool>,
+        events: std::sync::mpsc::Receiver<VmEvent>,
         accel_label: String,
     },
 }
@@ -332,6 +339,8 @@ struct RqemApp {
     direct_only: bool,
     tx: Option<Sender<VmConfig>>,
     stop_vm: Option<Arc<AtomicBool>>,
+    vm_events: Option<std::sync::mpsc::Receiver<VmEvent>>,
+    last_error: Option<String>,
     accel_label: String,
     profiles: Vec<VmProfile>,
     selected: usize,
@@ -359,6 +368,8 @@ impl RqemApp {
                 direct_only: true,
                 tx: None,
                 stop_vm: None,
+                vm_events: None,
+                last_error: None,
                 accel_label: "WHPX / TCG".to_string(),
                 profiles: vec![VmProfile {
                     name: "RQEM Session".to_string(),
@@ -394,12 +405,15 @@ impl RqemApp {
                 defaults,
                 tx,
                 stop_vm,
+                events,
                 accel_label,
             } => Self {
                 res,
                 direct_only: false,
                 tx: Some(tx),
                 stop_vm: Some(stop_vm),
+                vm_events: Some(events),
+                last_error: None,
                 accel_label,
                 profiles: vec![VmProfile {
                     name: "Default VM".to_string(),
@@ -555,6 +569,7 @@ impl RqemApp {
         if self.power == PowerState::Running {
             return;
         }
+        self.last_error = None;
         if let Some(stop) = &self.stop_vm {
             stop.store(false, Ordering::Relaxed);
         }
@@ -694,6 +709,25 @@ impl eframe::App for RqemApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ensure_logo(ctx);
         self.handle_dropped_files(ctx);
+
+        // Drain background VM lifecycle events so errors & exits never stay stuck on a black screen.
+        if let Some(rx) = &self.vm_events {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    VmEvent::Running => {
+                        self.power = PowerState::Running;
+                        self.last_error = None;
+                    }
+                    VmEvent::Stopped => {
+                        self.power = PowerState::PoweredOff;
+                    }
+                    VmEvent::Error(msg) => {
+                        self.power = PowerState::PoweredOff;
+                        self.last_error = Some(msg);
+                    }
+                }
+            }
+        }
 
         if self.power == PowerState::Running {
             self.update_fb_texture(ctx);
@@ -1116,6 +1150,32 @@ impl eframe::App for RqemApp {
 
                 ui.add_space(18.0);
 
+                if let Some(err) = self.last_error.clone() {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(0x3B, 0x18, 0x1A))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x99, 0x2B, 0x2E)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                                    format!("VM Error: {err}"),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.last_error = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
                 // Preview / Live Guest Display Stage
                 let avail_w = ui.available_width();
                 let preview_h = if self.power == PowerState::Running {
@@ -1235,7 +1295,7 @@ impl eframe::App for RqemApp {
                         // 2. Boot Disk
                         ui.horizontal(|ui| {
                             ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("Boot Disk (.qcow2)").size(13.0).strong());
+                                ui.label(RichText::new("Boot Disk").size(13.0).strong());
                             });
                             let disk_txt = basename(
                                 &self.profiles[self.selected].disk,
@@ -1415,19 +1475,18 @@ impl eframe::App for RqemApp {
 
                     let body_h = 370.0;
                     let search_q = self.settings_search.trim().to_ascii_lowercase();
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), body_h),
-                        egui::Layout::left_to_right(egui::Align::TOP),
-                        |ui| {
-                            // Left category rail
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(0x12, 0x15, 0x1B))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x2A, 0x34)))
-                                .rounding(Rounding::same(6.0))
-                                .inner_margin(egui::Margin::same(6.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(156.0);
-                                    ui.set_min_height(body_h - 14.0);
+                    ui.horizontal_top(|ui| {
+                        // Left category rail (explicit vertical layout so items stack cleanly).
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(0x12, 0x15, 0x1B))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x2A, 0x34)))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::same(6.0))
+                            .show(ui, |ui| {
+                                ui.set_width(154.0);
+                                ui.set_min_height(body_h - 14.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(142.0);
                                     for tab in SettingsTab::ALL {
                                         let matches_search = search_q.is_empty()
                                             || tab.keywords().contains(&search_q)
@@ -1478,15 +1537,19 @@ impl eframe::App for RqemApp {
                                         ui.add_space(2.0);
                                     }
                                 });
+                            });
 
-                            ui.add_space(12.0);
+                        ui.add_space(10.0);
 
-                            // Right panel content
+                        // Right panel content (explicit width + vertical layout).
+                        ui.vertical(|ui| {
+                            ui.set_width(516.0);
+                            ui.set_min_height(body_h - 4.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_content_scroll")
                                 .max_height(body_h - 6.0)
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_width(498.0);
                                     if let Some(p) = &mut self.settings_draft {
                                         match self.settings_tab {
                                             SettingsTab::General => {
@@ -1813,8 +1876,8 @@ impl eframe::App for RqemApp {
                                         }
                                     }
                                 });
-                        },
-                    );
+                        });
+                    });
 
                     ui.separator();
                     ui.add_space(4.0);

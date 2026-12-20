@@ -655,6 +655,7 @@ async fn main() -> ExitCode {
 
     if launcher {
         let (tx, rx) = std::sync::mpsc::channel::<rqem_ui::VmConfig>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<rqem_ui::VmEvent>();
         let gui_waiter = gui.clone();
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
@@ -722,18 +723,38 @@ async fn main() -> ExitCode {
                         backend.run(&mut machine, &opts)
                     });
                     *vcpu_bg.lock().unwrap() = Some(join);
+                    let _ = ev_tx.send(rqem_ui::VmEvent::Running);
                     Ok(())
                 });
+                let mut had_error = false;
                 if let Err(e) = built {
                     eprintln!("[rqem] launcher VM failed to start: {e}");
+                    let _ = ev_tx.send(rqem_ui::VmEvent::Error(e));
+                    had_error = true;
                 }
                 let vcpu_handle = vcpu_bg.lock().unwrap().take();
                 if let Some(j) = vcpu_handle {
-                    let _ = handle.block_on(j);
+                    match handle.block_on(j) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            eprintln!("[rqem] launcher VM exited with error: {e}");
+                            let _ = ev_tx.send(rqem_ui::VmEvent::Error(e.to_string()));
+                            had_error = true;
+                        }
+                        Err(e) => {
+                            let msg = format!("vCPU task failed: {e}");
+                            eprintln!("[rqem] {msg}");
+                            let _ = ev_tx.send(rqem_ui::VmEvent::Error(msg));
+                            had_error = true;
+                        }
+                    }
                 }
                 let slirp_handle = slirp_bg.lock().unwrap().take();
                 if let Some(j) = slirp_handle {
                     let _ = j.join();
+                }
+                if !had_error {
+                    let _ = ev_tx.send(rqem_ui::VmEvent::Stopped);
                 }
             }
         });
@@ -743,6 +764,7 @@ async fn main() -> ExitCode {
                 defaults: rqem_ui::LauncherDefaults::default(),
                 tx,
                 stop_vm: Arc::clone(&stop),
+                events: ev_rx,
                 accel_label,
             },
         );
