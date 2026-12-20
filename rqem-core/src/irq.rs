@@ -7,7 +7,10 @@
 //! owned by `Machine` and only touched by the vCPU thread or by device tick
 //! callbacks running on that same thread.
 
+use std::collections::VecDeque;
+
 pub const IOAPIC_NUM_PINS: usize = 24;
+const MAX_MSI_QUEUE: usize = 64;
 
 /// Intel 82093AA IOAPIC state integrated with [`IrqRouter`].
 #[derive(Debug, Clone)]
@@ -189,6 +192,7 @@ pub struct IrqRouter {
     slave_offset: u8,
     last_acked: u8,
     pub ioapic: IoApicState,
+    msi_pending: VecDeque<u8>,
 }
 
 impl Default for IrqRouter {
@@ -201,6 +205,7 @@ impl Default for IrqRouter {
             slave_offset: 0x70,
             last_acked: 15,
             ioapic: IoApicState::new(),
+            msi_pending: VecDeque::new(),
         }
     }
 }
@@ -237,6 +242,14 @@ impl IrqRouter {
 
     pub fn lower_gsi(&mut self, gsi: u8) {
         self.ioapic.set_pin_level(gsi, false);
+    }
+
+    /// Queue an edge-triggered MSI/MSI-X interrupt vector (`0x10..=0xFF`).
+    /// Drops invalid vectors (`< 0x10`) or vectors beyond the bounded queue cap.
+    pub fn raise_msi(&mut self, vector: u8) {
+        if vector >= 0x10 && self.msi_pending.len() < MAX_MSI_QUEUE {
+            self.msi_pending.push_back(vector);
+        }
     }
 
     pub fn set_mask(&mut self, irq: u8, masked: bool) {
@@ -306,11 +319,16 @@ impl IrqRouter {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.ioapic.has_pending() || self.pic_deliverable_mask() != 0
+        !self.msi_pending.is_empty()
+            || self.ioapic.has_pending()
+            || self.pic_deliverable_mask() != 0
     }
 
-    /// Acknowledge the next deliverable interrupt (IOAPIC first if unmasked, else 8259 PIC).
+    /// Acknowledge the next deliverable interrupt (MSI first, then IOAPIC if unmasked, else 8259 PIC).
     pub fn acknowledge(&mut self) -> Option<(u8, u8)> {
+        if let Some(vec) = self.msi_pending.pop_front() {
+            return Some((0xFF, vec));
+        }
         if let Some((gsi, vec)) = self.ioapic.acknowledge() {
             return Some((gsi, vec));
         }
@@ -377,5 +395,32 @@ mod tests {
         assert_eq!(r.vector_of(8), 0x70);
         assert_eq!(r.vector_of(15), 0x77);
         assert_eq!(r.irq_of_vector(0x77), Some(15));
+    }
+
+    #[test]
+    fn msi_queue_validates_and_bounds_vectors() {
+        let mut r = IrqRouter::default();
+        // Vectors < 0x10 are reserved CPU exceptions and ignored.
+        r.raise_msi(0x0F);
+        assert!(!r.has_pending());
+        assert_eq!(r.acknowledge(), None);
+
+        // Valid MSI vectors deliver FIFO with source marker 0xFF.
+        r.raise_msi(0x41);
+        r.raise_msi(0x42);
+        assert!(r.has_pending());
+        assert_eq!(r.acknowledge(), Some((0xFF, 0x41)));
+        assert_eq!(r.acknowledge(), Some((0xFF, 0x42)));
+        assert_eq!(r.acknowledge(), None);
+
+        // Queue stays bounded at MAX_MSI_QUEUE.
+        for i in 0..100u8 {
+            r.raise_msi(0x50u8.wrapping_add(i));
+        }
+        let mut count = 0;
+        while r.acknowledge().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, MAX_MSI_QUEUE);
     }
 }

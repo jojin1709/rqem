@@ -2,6 +2,12 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.9.0] - 2026-12-20
+
+### Added
+- Bounded MSI/MSI-X vector injection queue (`IrqRouter::raise_msi`) delivered ahead of IOAPIC/PIC lines with exception-vector filtering (`>= 0x10`).
+- Multi-CPU MADT builder (`acpi::build_madt_with_cpus`) and `--cpus` CLI flag validation (defaulting to `1`; rejecting unsupported `>1` honestly until multi-vCPU AP threads are implemented).
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

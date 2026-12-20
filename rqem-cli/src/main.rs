@@ -51,6 +51,7 @@ OPTIONS:
                          fallback. none: no audio device.
     --version            Print version and exit.
     --memory-mib <n>     Guest RAM in MiB (default: 128).
+    --cpus <n>           Virtual CPU count (default: 1; SMP >1 not yet supported).
     --accel <name>       auto (default) | whpx | tcg
     --max-exits <n>      Stop after n exits (whpx) / instructions (tcg). For smoke tests.
     -v, --verbose        Log early VM exits and device traffic.
@@ -142,6 +143,15 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
             "--memory-mib" => {
                 let v = take_value(&mut i, "--memory-mib")?;
                 cfg.memory_mib = v.parse().map_err(|_| format!("bad --memory-mib '{v}'"))?;
+            }
+            "--cpus" => {
+                let v = take_value(&mut i, "--cpus")?;
+                let n: u32 = v.parse().map_err(|_| format!("bad --cpus '{v}'"))?;
+                if n != 1 {
+                    return Err(format!(
+                        "--cpus {n} is not yet supported (single-vCPU execution only)"
+                    ));
+                }
             }
             "--max-exits" => {
                 let v = take_value(&mut i, "--max-exits")?;

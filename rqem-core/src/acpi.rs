@@ -157,13 +157,21 @@ fn build_spcr() -> Vec<u8> {
 }
 
 fn build_madt() -> Vec<u8> {
+    build_madt_with_cpus(1)
+}
+
+/// Build a MADT describing `cpu_count` enabled Local APICs (`APIC ID 0..cpu_count`).
+/// Callers must only advertise `cpu_count` matching the actual vCPUs executed by the backend.
+pub fn build_madt_with_cpus(cpu_count: u8) -> Vec<u8> {
     let mut b = vec![0u8; 44];
     b[36..40].copy_from_slice(&ACPI_LAPIC_ADDR.to_le_bytes());
     b[40..44].copy_from_slice(&1u32.to_le_bytes()); // Flags: PCAT_COMPAT (dual 8259 present)
 
-    // Type 0: Processor Local APIC (single vCPU: Processor UID 0, APIC ID 0, Enabled).
-    b.extend_from_slice(&[0, 8, 0, 0]);
-    b.extend_from_slice(&1u32.to_le_bytes());
+    // Type 0: Processor Local APIC entries (Processor UID = id, APIC ID = id, Enabled).
+    for id in 0..cpu_count.max(1) {
+        b.extend_from_slice(&[0, 8, id, id]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+    }
 
     // Type 1: I/O APIC (ID 0, Address 0xFEC0_0000, GSI Base 0).
     b.push(1);
@@ -617,5 +625,25 @@ mod tests {
         let direct = build_acpi_bundle(tables_gpa);
         assert_eq!(fw.tables, direct.tables);
         assert_eq!(fw.rsdp, direct.rsdp);
+    }
+
+    #[test]
+    fn madt_with_multiple_cpus_has_valid_checksum_and_entries() {
+        let madt = build_madt_with_cpus(4);
+        assert_eq!(&madt[0..4], b"APIC");
+        let len = u32::from_le_bytes(madt[4..8].try_into().unwrap()) as usize;
+        assert_eq!(len, madt.len());
+        assert!(verify_acpi_checksum(&madt));
+        let mut pos = 44;
+        let mut ids = Vec::new();
+        while pos < len {
+            let ty = madt[pos];
+            let elen = madt[pos + 1] as usize;
+            if ty == 0 {
+                ids.push(madt[pos + 3]);
+            }
+            pos += elen;
+        }
+        assert_eq!(ids, vec![0, 1, 2, 3]);
     }
 }
