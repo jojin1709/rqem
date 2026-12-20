@@ -295,7 +295,7 @@ impl VgaDevice {
 
 impl PioDevice for VgaDevice {
     fn pio_read(&mut self, port: u16, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let v: u64 = match port {
             0x1CF => {
                 let idx = st.dispi_index;
@@ -314,9 +314,9 @@ impl PioDevice for VgaDevice {
                 }
                 r
             }
-            0x3C5 => st.seq[st.seq_latch()] as u64,
-            0x3CF => st.gc[st.gc_latch()] as u64,
-            0x3D5 | 0x3B5 => st.crtc[st.crtc_latch()] as u64,
+            0x3C5 => st.seq.get(st.seq_latch()).copied().unwrap_or(0) as u64,
+            0x3CF => st.gc.get(st.gc_latch()).copied().unwrap_or(0) as u64,
+            0x3D5 | 0x3B5 => st.crtc.get(st.crtc_latch()).copied().unwrap_or(0) as u64,
             0x3C9 => {
                 let c = st.palette_dac[st.dac_index as usize];
                 let v = c[st.dac_state as usize & 2] as u64;
@@ -332,7 +332,7 @@ impl PioDevice for VgaDevice {
     }
 
     fn pio_write(&mut self, port: u16, size: u8, value: u64, _ctx: &mut BusCtx<'_>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let v = value as u8;
         match port {
             0x1CE => {
@@ -348,7 +348,9 @@ impl PioDevice for VgaDevice {
                     st.attr_second_write = true;
                 } else {
                     let ai = (st.attr_latch & 0x1F) as usize;
-                    st.attr[ai] = v;
+                    if let Some(slot) = st.attr.get_mut(ai) {
+                        *slot = v;
+                    }
                     st.attr_second_write = false;
                     st.dirty = true;
                 }
@@ -357,7 +359,9 @@ impl PioDevice for VgaDevice {
             0x3C4 => st.set_seq_latch(v),
             0x3C5 => {
                 let i = st.seq_latch();
-                st.seq[i] = v;
+                if let Some(slot) = st.seq.get_mut(i) {
+                    *slot = v;
+                }
             }
             0x3C8 => {
                 st.dac_index = v;
@@ -374,12 +378,16 @@ impl PioDevice for VgaDevice {
             0x3CE => st.set_gc_latch(v),
             0x3CF => {
                 let i = st.gc_latch();
-                st.gc[i] = v;
+                if let Some(slot) = st.gc.get_mut(i) {
+                    *slot = v;
+                }
             }
             0x3D4 | 0x3B4 => st.set_crtc_latch(v),
             0x3D5 | 0x3B5 => {
                 let i = st.crtc_latch();
-                st.crtc[i] = v;
+                if let Some(slot) = st.crtc.get_mut(i) {
+                    *slot = v;
+                }
                 st.dirty = true;
             }
             _ => {
@@ -436,7 +444,7 @@ impl MmioDevice for VgaFbBar {
         u64::from_le_bytes(tmp)
     }
     fn mmio_write(&mut self, off: u64, size: u8, val: u64, _ctx: &mut BusCtx<'_>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let i = off as usize;
         if i < st.vbe_fb.len() {
             let bytes = val.to_le_bytes();
@@ -454,7 +462,7 @@ pub struct VgaRegBar {
 
 impl MmioDevice for VgaRegBar {
     fn mmio_read(&mut self, off: u64, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let idx = if off >= 0x500 {
             ((off - 0x500) / 2) as u16
         } else {
@@ -463,7 +471,7 @@ impl MmioDevice for VgaRegBar {
         (st.dispi_read(idx) as u64) & lane_mask64(size)
     }
     fn mmio_write(&mut self, off: u64, size: u8, val: u64, _ctx: &mut BusCtx<'_>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let idx = if off >= 0x500 {
             ((off - 0x500) / 2) as u16
         } else {
@@ -555,6 +563,25 @@ mod tests {
 
     fn ctx<'a>(irq: &'a mut IrqRouter, mem: &'a mut GuestMemory) -> BusCtx<'a> {
         BusCtx { irq, mem }
+    }
+
+    #[test]
+    fn vga_out_of_bounds_register_indices_never_panic() {
+        let state = Arc::new(Mutex::new(VgaState::new()));
+        let mut dev = VgaDevice::new(state);
+        let mut irq = IrqRouter::default();
+        let mut mem = GuestMemory::new(4096);
+        let mut c = ctx(&mut irq, &mut mem);
+        // Guest writes out-of-range indices to CRTC (0x3D4), SEQ (0x3C4), GC (0x3CE).
+        dev.pio_write(0x3D4, 1, 25, &mut c);
+        assert_eq!(dev.pio_read(0x3D5, 1, &mut c), 0);
+        dev.pio_write(0x3D5, 1, 0xAB, &mut c);
+        dev.pio_write(0x3C4, 1, 255, &mut c);
+        assert_eq!(dev.pio_read(0x3C5, 1, &mut c), 0);
+        dev.pio_write(0x3C5, 1, 0xCD, &mut c);
+        dev.pio_write(0x3CE, 1, 255, &mut c);
+        assert_eq!(dev.pio_read(0x3CF, 1, &mut c), 0);
+        dev.pio_write(0x3CF, 1, 0xEF, &mut c);
     }
 
     #[test]
