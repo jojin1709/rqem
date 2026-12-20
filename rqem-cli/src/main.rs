@@ -303,6 +303,30 @@ fn build_machine(
         0x40,
         Box::new(rqem_devices::pci::AcpiPmIo::default()),
     );
+    // Stub APM/SMI command ports (0xB2/0xB3): SeaBIOS writes 0x01 to 0xB3, then
+    // 0x00 to 0xB2 and polls `inb(0xB3) == 0`. Clear 0xB3 on 0xB2 write so
+    // smm_setup() completes instead of spinning forever without SMM emulation.
+    struct ApmPort([u8; 2]);
+    impl rqem_core::PioDevice for ApmPort {
+        fn pio_read(&mut self, port: u16, _size: u8, _ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
+            self.0.get((port - 0xB2) as usize).copied().unwrap_or(0) as u64
+        }
+        fn pio_write(
+            &mut self,
+            port: u16,
+            _size: u8,
+            value: u64,
+            _ctx: &mut rqem_core::BusCtx<'_>,
+        ) {
+            if port == 0xB2 {
+                self.0[0] = value as u8;
+                self.0[1] = 0; // Acknowledge SMI handshake
+            } else if port == 0xB3 {
+                self.0[1] = value as u8;
+            }
+        }
+    }
+    machine.register_pio(0xB2, 2, Box::new(ApmPort([0, 0])));
     machine.register_pio(
         0x510,
         12,

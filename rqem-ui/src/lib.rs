@@ -334,6 +334,19 @@ fn unique_clone_name(base: &str, existing: &[VmProfile]) -> String {
     candidate
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneralSubTab {
+    Identity,
+    Description,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemSubTab {
+    Motherboard,
+    Processor,
+    Acceleration,
+}
+
 struct RqemApp {
     res: GuiResources,
     direct_only: bool,
@@ -347,6 +360,8 @@ struct RqemApp {
     power: PowerState,
     show_settings: bool,
     settings_tab: SettingsTab,
+    general_sub: GeneralSubTab,
+    system_sub: SystemSubTab,
     settings_search: String,
     settings_draft: Option<VmProfile>,
     show_about: bool,
@@ -389,6 +404,8 @@ impl RqemApp {
                 power: PowerState::Running,
                 show_settings: false,
                 settings_tab: SettingsTab::General,
+                general_sub: GeneralSubTab::Identity,
+                system_sub: SystemSubTab::Motherboard,
                 settings_search: String::new(),
                 settings_draft: None,
                 show_about: false,
@@ -433,6 +450,8 @@ impl RqemApp {
                 power: PowerState::PoweredOff,
                 show_settings: false,
                 settings_tab: SettingsTab::General,
+                general_sub: GeneralSubTab::Identity,
+                system_sub: SystemSubTab::Motherboard,
                 settings_search: String::new(),
                 settings_draft: None,
                 show_about: false,
@@ -1450,7 +1469,7 @@ impl eframe::App for RqemApp {
                 .id(egui::Id::new("rqem_settings_modal"))
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(720.0, 470.0))
+                .fixed_size(Vec2::new(760.0, 490.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -1553,131 +1572,143 @@ impl eframe::App for RqemApp {
                                     if let Some(p) = &mut self.settings_draft {
                                         match self.settings_tab {
                                             SettingsTab::General => {
-                                                ui.label(RichText::new("Identity").strong().size(13.5));
+                                                ui.horizontal(|ui| {
+                                                    ui.selectable_value(&mut self.general_sub, GeneralSubTab::Identity, "Identity");
+                                                    ui.selectable_value(&mut self.general_sub, GeneralSubTab::Description, "Description");
+                                                });
+                                                ui.separator();
                                                 ui.add_space(6.0);
-                                                egui::Grid::new("gen_grid")
-                                                    .num_columns(2)
-                                                    .spacing([18.0, 10.0])
-                                                    .show(ui, |ui| {
-                                                        ui.label("VM Name");
-                                                        ui.add_enabled(
-                                                            !locked,
-                                                            egui::TextEdit::singleline(&mut p.name)
-                                                                .desired_width(300.0),
-                                                        );
-                                                        ui.end_row();
-
-                                                        ui.label("Icon Badge");
-                                                        ui.add_enabled_ui(!locked, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                for badge in ["VM", "LNX", "WIN", "EFI", "ISO"] {
-                                                                    ui.selectable_value(
-                                                                        &mut p.badge,
-                                                                        badge,
-                                                                        badge,
-                                                                    );
-                                                                }
+                                                match self.general_sub {
+                                                    GeneralSubTab::Identity => {
+                                                        egui::Grid::new("gen_grid")
+                                                            .num_columns(2)
+                                                            .spacing([18.0, 10.0])
+                                                            .show(ui, |ui| {
+                                                                ui.label("VM Name");
+                                                                ui.add_enabled(!locked, egui::TextEdit::singleline(&mut p.name).desired_width(300.0));
+                                                                ui.end_row();
+                                                                ui.label("Icon Badge");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        for badge in ["VM", "LNX", "WIN", "EFI", "ISO"] {
+                                                                            ui.selectable_value(&mut p.badge, badge, badge);
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.end_row();
+                                                                ui.label("Disk Format");
+                                                                let fmt = p.disk.as_ref().and_then(|d| d.extension()).map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_else(|| "None attached".into());
+                                                                ui.label(fmt);
+                                                                ui.end_row();
                                                             });
-                                                        });
-                                                        ui.end_row();
-
-                                                        ui.label("Description");
-                                                        ui.add_enabled(
-                                                            !locked,
-                                                            egui::TextEdit::multiline(&mut p.description)
-                                                                .desired_width(300.0)
-                                                                .desired_rows(4)
-                                                                .hint_text("Optional notes for this VM..."),
-                                                        );
-                                                        ui.end_row();
-                                                    });
-                                                ui.add_space(10.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Tip: Right-click any VM in the sidebar to clone, remove, start, or reveal its disk in Explorer.",
-                                                    )
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
-                                                );
+                                                        ui.add_space(10.0);
+                                                        ui.label(RichText::new("Tip: Right-click any VM in the sidebar to clone, remove, start, or reveal its disk in Explorer.").size(11.5).color(Color32::from_rgb(0x8B, 0x94, 0x9E)));
+                                                    }
+                                                    GeneralSubTab::Description => {
+                                                        ui.label(RichText::new("Notes & Description").strong().size(13.0));
+                                                        ui.add_space(6.0);
+                                                        ui.add_enabled(!locked, egui::TextEdit::multiline(&mut p.description).desired_width(460.0).desired_rows(9).hint_text("Optional notes for this VM..."));
+                                                    }
+                                                }
                                             }
                                             SettingsTab::System => {
-                                                ui.label(RichText::new("Motherboard & Memory").strong().size(13.5));
+                                                ui.horizontal(|ui| {
+                                                    ui.selectable_value(&mut self.system_sub, SystemSubTab::Motherboard, "Motherboard");
+                                                    ui.selectable_value(&mut self.system_sub, SystemSubTab::Processor, "Processor");
+                                                    ui.selectable_value(&mut self.system_sub, SystemSubTab::Acceleration, "Acceleration");
+                                                });
+                                                ui.separator();
                                                 ui.add_space(6.0);
-                                                egui::Grid::new("sys_grid")
-                                                    .num_columns(2)
-                                                    .spacing([18.0, 10.0])
-                                                    .show(ui, |ui| {
-                                                        ui.label("Base Memory");
-                                                        ui.add_enabled_ui(!locked, |ui| {
-                                                            ui.vertical(|ui| {
-                                                                ui.add(
-                                                                    egui::Slider::new(&mut p.memory_mib, 128..=8192)
-                                                                        .step_by(128.0)
-                                                                        .suffix(" MB"),
-                                                                );
-                                                                ui.horizontal(|ui| {
-                                                                    for mb in [512u64, 1024, 2048, 4096] {
-                                                                        ui.selectable_value(
-                                                                            &mut p.memory_mib,
-                                                                            mb,
-                                                                            format!("{mb} MB"),
-                                                                        );
-                                                                    }
+                                                match self.system_sub {
+                                                    SystemSubTab::Motherboard => {
+                                                        egui::Grid::new("sys_mb_grid")
+                                                            .num_columns(2)
+                                                            .spacing([18.0, 10.0])
+                                                            .show(ui, |ui| {
+                                                                ui.label("Base Memory");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    ui.vertical(|ui| {
+                                                                        ui.add(egui::Slider::new(&mut p.memory_mib, 128..=8192).step_by(128.0).suffix(" MB"));
+                                                                        ui.horizontal(|ui| {
+                                                                            for mb in [512u64, 1024, 2048, 4096] {
+                                                                                ui.selectable_value(&mut p.memory_mib, mb, format!("{mb} MB"));
+                                                                            }
+                                                                        });
+                                                                    });
                                                                 });
-                                                            });
-                                                        });
-                                                        ui.end_row();
-
-                                                        ui.label("Processors");
-                                                        ui.label("1 vCPU (SMP >1 not yet supported)");
-                                                        ui.end_row();
-
-                                                        ui.label("Acceleration");
-                                                        ui.add_enabled_ui(!locked, |ui| {
-                                                            egui::ComboBox::from_id_salt("accel_combo")
-                                                                .selected_text(match p.accel.as_str() {
-                                                                    "whpx" => "WHPX (Hardware)",
-                                                                    "tcg" => "TCG (Software)",
-                                                                    _ => "Auto (Prefer WHPX)",
-                                                                })
-                                                                .show_ui(ui, |ui| {
-                                                                    ui.selectable_value(&mut p.accel, "auto".into(), "Auto (Prefer WHPX)");
-                                                                    ui.selectable_value(&mut p.accel, "whpx".into(), "WHPX (Hardware)");
-                                                                    ui.selectable_value(&mut p.accel, "tcg".into(), "TCG (Software)");
+                                                                ui.end_row();
+                                                                ui.label("Chipset");
+                                                                ui.label("Intel 440FX + PIIX4 PM");
+                                                                ui.end_row();
+                                                                ui.label("Firmware");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.selectable_value(&mut p.uefi, false, "SeaBIOS (Legacy)");
+                                                                        ui.selectable_value(&mut p.uefi, true, "UEFI (EDK II)");
+                                                                    });
                                                                 });
-                                                        });
-                                                        ui.end_row();
-
-                                                        ui.label("Firmware");
-                                                        ui.add_enabled_ui(!locked, |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.selectable_value(&mut p.uefi, false, "SeaBIOS (Legacy)");
-                                                                ui.selectable_value(&mut p.uefi, true, "UEFI (EDK II)");
+                                                                ui.end_row();
+                                                                if p.uefi {
+                                                                    ui.label("UEFI NVRAM (VARS)");
+                                                                    ui.add_enabled_ui(!locked, |ui| {
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.label(basename(&p.uefi_vars, "Volatile (RAM)"));
+                                                                            if ui.button("Browse...").clicked() {
+                                                                                if let Some(f) = rfd::FileDialog::new().add_filter("UEFI Vars", &["fd", "bin", "vars"]).pick_file() {
+                                                                                    p.uefi_vars = Some(f);
+                                                                                }
+                                                                            }
+                                                                            if p.uefi_vars.is_some() && ui.button("Clear").clicked() {
+                                                                                p.uefi_vars = None;
+                                                                            }
+                                                                        });
+                                                                    });
+                                                                    ui.end_row();
+                                                                }
+                                                                ui.label("Features");
+                                                                ui.label("I/O APIC (82093AA) · ACPI 2.0+ (SPCR) · UTC RTC");
+                                                                ui.end_row();
                                                             });
-                                                        });
-                                                        ui.end_row();
-
-                                                        if p.uefi {
-                                                            ui.label("UEFI NVRAM (VARS)");
-                                                            ui.add_enabled_ui(!locked, |ui| {
-                                                                ui.horizontal(|ui| {
-                                                                    ui.label(basename(&p.uefi_vars, "Volatile (RAM)"));
-                                                                    if ui.button("Browse...").clicked() {
-                                                                        if let Some(f) = rfd::FileDialog::new()
-                                                                            .add_filter("UEFI Vars", &["fd", "bin", "vars"])
-                                                                            .pick_file()
-                                                                        {
-                                                                            p.uefi_vars = Some(f);
-                                                                        }
-                                                                    }
-                                                                    if p.uefi_vars.is_some() && ui.button("Clear").clicked() {
-                                                                        p.uefi_vars = None;
-                                                                    }
+                                                    }
+                                                    SystemSubTab::Processor => {
+                                                        egui::Grid::new("sys_cpu_grid")
+                                                            .num_columns(2)
+                                                            .spacing([18.0, 10.0])
+                                                            .show(ui, |ui| {
+                                                                ui.label("Processors");
+                                                                ui.label("1 vCPU");
+                                                                ui.end_row();
+                                                                ui.label("SMP (>1 vCPU)");
+                                                                ui.label("Not yet implemented");
+                                                                ui.end_row();
+                                                            });
+                                                    }
+                                                    SystemSubTab::Acceleration => {
+                                                        egui::Grid::new("sys_acc_grid")
+                                                            .num_columns(2)
+                                                            .spacing([18.0, 10.0])
+                                                            .show(ui, |ui| {
+                                                                ui.label("Backend");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    egui::ComboBox::from_id_salt("accel_combo")
+                                                                        .selected_text(match p.accel.as_str() {
+                                                                            "whpx" => "WHPX (Hardware)",
+                                                                            "tcg" => "TCG (Software)",
+                                                                            _ => "Auto (Prefer WHPX)",
+                                                                        })
+                                                                        .show_ui(ui, |ui| {
+                                                                            ui.selectable_value(&mut p.accel, "auto".into(), "Auto (Prefer WHPX)");
+                                                                            ui.selectable_value(&mut p.accel, "whpx".into(), "WHPX (Hardware)");
+                                                                            ui.selectable_value(&mut p.accel, "tcg".into(), "TCG (Software)");
+                                                                        });
                                                                 });
+                                                                ui.end_row();
+                                                                ui.label("Host Platform");
+                                                                ui.label(&self.accel_label);
+                                                                ui.end_row();
                                                             });
-                                                            ui.end_row();
-                                                        }
-                                                    });
+                                                    }
+                                                }
                                             }
                                             SettingsTab::Storage => {
                                                 ui.label(RichText::new("VirtIO 1.0 Storage (PCI 00:05.0)").strong().size(13.5));
