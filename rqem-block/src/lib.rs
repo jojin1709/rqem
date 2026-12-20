@@ -3,16 +3,25 @@
 //! Formats (modelled on `qemu-master/block/qcow2.c` + `qcow2.h`, and
 //! `qemu-master/block/raw-format.c`):
 //! - `raw`: whole file is the disk.
-//! - `qcow2`: header parse, L1/L2 cluster lookup, reads anywhere, writes
-//!   only to already-allocated standard clusters. Compressed clusters and
-//!   allocation-on-write (refcounting) are not implemented in v0.1 —
-//!   snapshot/internal formats are rejected on open.
+//! - `qcow2`: v2/v3 copy-on-write with refcount table growth & backing files.
+//! - `vdi`: VirtualBox v1.1 fixed and dynamic images (read/write).
+//! - `vmdk`: VMware monolithicSparse (`KDMV`) images (read/write).
+//! - `vhd`: Microsoft fixed and dynamic VHD images (read/write).
+//! - `vhdx`: Microsoft VHDX images (read + write to allocated blocks).
 
 mod qcow2;
 mod raw;
+mod vdi;
+mod vhd;
+mod vhdx;
+mod vmdk;
 
 pub use qcow2::{Qcow2Header, Qcow2Image};
 pub use raw::RawImage;
+pub use vdi::{VdiHeader, VdiImage};
+pub use vhd::{VhdHeader, VhdImage};
+pub use vhdx::{VhdxHeader, VhdxImage};
+pub use vmdk::{VmdkHeader, VmdkImage};
 
 use std::fmt;
 use std::io;
@@ -113,16 +122,62 @@ pub(crate) fn open_image_with_depth(
     readonly: bool,
     depth: usize,
 ) -> BlockResult<Box<dyn BlockDevice>> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
-    let mut magic = [0u8; 4];
-    let n = f.read(&mut magic)?;
-    drop(f);
-    if n == 4 && &magic == b"QFI\xfb" {
-        Ok(Box::new(Qcow2Image::open_with_depth(
+    let file_len = f.metadata()?.len();
+    let mut head = [0u8; 0x48];
+    let n = f.read(&mut head)?;
+
+    // 1. QEMU qcow2 ("QFI\xfb")
+    if n >= 4 && &head[..4] == b"QFI\xfb" {
+        drop(f);
+        return Ok(Box::new(Qcow2Image::open_with_depth(
             path, !readonly, depth,
-        )?))
-    } else if readonly {
+        )?));
+    }
+
+    // 2. VMware monolithicSparse VMDK ("KDMV")
+    if n >= 4 && &head[..4] == b"KDMV" {
+        drop(f);
+        return Ok(Box::new(VmdkImage::open(path, !readonly)?));
+    }
+
+    // 3. VMware text descriptor VMDK (multi-extent) — reject cleanly instead of raw corruption.
+    if n >= 21 && &head[..21] == b"# Disk DescriptorFile" {
+        return Err(BlockError::UnsupportedFeature(
+            "split/text-descriptor VMDK (convert to monolithicSparse or qcow2)",
+        ));
+    }
+
+    // 4. Microsoft VHDX ("vhdxfile")
+    if n >= 8 && &head[..8] == vhdx::VHDX_SIGNATURE {
+        drop(f);
+        return Ok(Box::new(VhdxImage::open(path, !readonly)?));
+    }
+
+    // 5. VirtualBox VDI (0xBEDA_107F signature at offset 0x40)
+    if n >= 0x44
+        && u32::from_le_bytes([head[0x40], head[0x41], head[0x42], head[0x43]])
+            == vdi::VDI_SIGNATURE
+    {
+        drop(f);
+        return Ok(Box::new(VdiImage::open(path, !readonly)?));
+    }
+
+    // 6. Microsoft VHD ("conectix" footer in last 512 bytes)
+    if file_len >= 512 {
+        let mut footer = [0u8; 8];
+        if f.seek(SeekFrom::Start(file_len - 512)).is_ok()
+            && f.read_exact(&mut footer).is_ok()
+            && &footer == vhd::VHD_COOKIE
+        {
+            drop(f);
+            return Ok(Box::new(VhdImage::open(path, !readonly)?));
+        }
+    }
+
+    drop(f);
+    if readonly {
         Ok(Box::new(RawImage::open_readonly(path)?))
     } else {
         Ok(Box::new(RawImage::open(path)?))

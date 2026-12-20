@@ -32,6 +32,85 @@ const REPO_URL: &str = "https://github.com/jojin1709/rqem";
 const WEBSITE_URL: &str = "https://jojin1709.github.io/rqem/";
 const RELEASES_API_URL: &str = "https://api.github.com/repos/jojin1709/rqem/releases/latest";
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hide_console(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    System,
+    Storage,
+    Display,
+    Audio,
+    Network,
+    Serial,
+    Updates,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 8] = [
+        Self::General,
+        Self::System,
+        Self::Storage,
+        Self::Display,
+        Self::Audio,
+        Self::Network,
+        Self::Serial,
+        Self::Updates,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::System => "System",
+            Self::Storage => "Storage",
+            Self::Display => "Display",
+            Self::Audio => "Audio",
+            Self::Network => "Network",
+            Self::Serial => "Serial & Logs",
+            Self::Updates => "Updates",
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::General => "GEN",
+            Self::System => "SYS",
+            Self::Storage => "DSK",
+            Self::Display => "VGA",
+            Self::Audio => "AUD",
+            Self::Network => "NET",
+            Self::Serial => "COM",
+            Self::Updates => "UPD",
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::General => "general name description notes os badge identity",
+            Self::System => "system memory ram cpu processor acceleration whpx tcg firmware bios uefi nvram vars",
+            Self::Storage => "storage disk qcow2 raw img cdrom iso optical virtio blk",
+            Self::Display => "display vga bochs vbe framebuffer graphics",
+            Self::Audio => "audio sound ac97 cpal wasapi",
+            Self::Network => "network nat slirp virtio net ip dns gateway",
+            Self::Serial => "serial com1 uart 16550 logs verbose diagnostics spcr",
+            Self::Updates => "updates version release github check",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub disk: Option<PathBuf>,
@@ -80,6 +159,7 @@ pub enum GuiMode {
 struct VmProfile {
     name: String,
     badge: &'static str,
+    description: String,
     disk: Option<PathBuf>,
     cdrom: Option<PathBuf>,
     memory_mib: u64,
@@ -206,14 +286,45 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 fn open_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        hide_console(&mut cmd);
+        let _ = cmd.spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+fn show_in_explorer(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(format!("/select,{}", path.display()));
+        hide_console(&mut cmd);
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
+fn unique_clone_name(base: &str, existing: &[VmProfile]) -> String {
+    let candidate = format!("{base} Clone");
+    if !existing.iter().any(|p| p.name == candidate) {
+        return candidate;
+    }
+    for n in 2..=999 {
+        let c = format!("{base} Clone {n}");
+        if !existing.iter().any(|p| p.name == c) {
+            return c;
+        }
+    }
+    candidate
 }
 
 struct RqemApp {
@@ -226,7 +337,11 @@ struct RqemApp {
     selected: usize,
     power: PowerState,
     show_settings: bool,
+    settings_tab: SettingsTab,
+    settings_search: String,
+    settings_draft: Option<VmProfile>,
     show_about: bool,
+    vm_search: String,
     update_status: UpdateStatus,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
     fb_texture: Option<TextureHandle>,
@@ -248,6 +363,7 @@ impl RqemApp {
                 profiles: vec![VmProfile {
                     name: "RQEM Session".to_string(),
                     badge: "VM",
+                    description: String::new(),
                     disk: None,
                     cdrom: None,
                     memory_mib: 1024,
@@ -261,7 +377,11 @@ impl RqemApp {
                 selected: 0,
                 power: PowerState::Running,
                 show_settings: false,
+                settings_tab: SettingsTab::General,
+                settings_search: String::new(),
+                settings_draft: None,
                 show_about: false,
+                vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
                 update_rx: None,
                 fb_texture: None,
@@ -284,6 +404,7 @@ impl RqemApp {
                 profiles: vec![VmProfile {
                     name: "Default VM".to_string(),
                     badge: "VM",
+                    description: String::new(),
                     disk: None,
                     cdrom: None,
                     memory_mib: defaults.memory_mib,
@@ -297,7 +418,11 @@ impl RqemApp {
                 selected: 0,
                 power: PowerState::PoweredOff,
                 show_settings: false,
+                settings_tab: SettingsTab::General,
+                settings_search: String::new(),
+                settings_draft: None,
                 show_about: false,
+                vm_search: String::new(),
                 update_status: UpdateStatus::Idle,
                 update_rx: None,
                 fb_texture: None,
@@ -309,21 +434,63 @@ impl RqemApp {
         }
     }
 
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.settings_draft = Some(self.profiles[self.selected].clone());
+        self.settings_search.clear();
+        self.show_settings = true;
+        self.show_about = false;
+    }
+
+    fn clone_vm(&mut self, idx: usize) {
+        if self.power != PowerState::PoweredOff || idx >= self.profiles.len() {
+            return;
+        }
+        let mut cloned = self.profiles[idx].clone();
+        cloned.name = unique_clone_name(&cloned.name, &self.profiles);
+        self.profiles.push(cloned);
+        self.selected = self.profiles.len() - 1;
+    }
+
+    fn remove_vm(&mut self, idx: usize) {
+        if self.power != PowerState::PoweredOff || self.profiles.len() <= 1 {
+            return;
+        }
+        if idx < self.profiles.len() {
+            self.profiles.remove(idx);
+            if self.selected >= self.profiles.len() {
+                self.selected = self.profiles.len() - 1;
+            }
+        }
+    }
+
+    fn sort_vms(&mut self) {
+        if self.profiles.len() <= 1 {
+            return;
+        }
+        let sel_name = self.profiles[self.selected].name.clone();
+        self.profiles.sort_by_key(|p| p.name.to_ascii_lowercase());
+        if let Some(pos) = self.profiles.iter().position(|p| p.name == sel_name) {
+            self.selected = pos;
+        }
+    }
+
     fn start_update_check(&mut self) {
         self.update_status = UpdateStatus::Checking;
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = std::process::Command::new("curl.exe")
-                .args([
-                    "-fsSL",
-                    "--max-time",
-                    "8",
-                    "-H",
-                    "User-Agent: rqem-updater",
-                    RELEASES_API_URL,
-                ])
-                .output();
+            let mut cmd = std::process::Command::new("curl.exe");
+            cmd.args([
+                "-fsSL",
+                "--max-time",
+                "8",
+                "-H",
+                "User-Agent: rqem-updater",
+                RELEASES_API_URL,
+            ]);
+            hide_console(&mut cmd);
+            let result = cmd.output();
             let status = match result {
                 Ok(out) if out.status.success() => {
                     let body = String::from_utf8_lossy(&out.stdout);
@@ -414,7 +581,7 @@ impl RqemApp {
             .set_title("Select Boot Disk Image")
             .add_filter(
                 "Disk images",
-                &["qcow2", "qcow", "img", "raw", "vhd", "vhdx"],
+                &["qcow2", "qcow", "vdi", "vmdk", "vhd", "vhdx", "img", "raw"],
             )
             .add_filter("All files", &["*"])
             .pick_file()
@@ -531,6 +698,26 @@ impl eframe::App for RqemApp {
         if self.power == PowerState::Running {
             self.update_fb_texture(ctx);
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if matches!(self.update_status, UpdateStatus::Checking) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Launcher keyboard shortcuts when not typing in a text field.
+        if !self.direct_only && !ctx.wants_keyboard_input() {
+            let (open_s, clone_s, del_s) = ctx.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::S),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::O),
+                    i.key_pressed(egui::Key::Delete),
+                )
+            });
+            if open_s {
+                self.open_settings(SettingsTab::General);
+            } else if clone_s && self.power == PowerState::PoweredOff {
+                self.clone_vm(self.selected);
+            } else if del_s && self.power == PowerState::PoweredOff {
+                self.remove_vm(self.selected);
+            }
         }
 
         if self.direct_only {
@@ -573,6 +760,7 @@ impl eframe::App for RqemApp {
                         self.profiles.push(VmProfile {
                             name: format!("VM {idx}"),
                             badge: "VM",
+                            description: String::new(),
                             disk: None,
                             cdrom: None,
                             memory_mib: 1024,
@@ -595,8 +783,7 @@ impl eframe::App for RqemApp {
                         self.pick_disk();
                     }
                     if ui.add(egui::Button::new("Settings").frame(false)).clicked() {
-                        self.show_settings = true;
-                        self.show_about = false;
+                        self.open_settings(SettingsTab::General);
                     }
                     if ui.add(egui::Button::new("About").frame(false)).clicked() {
                         self.show_about = true;
@@ -683,9 +870,29 @@ impl eframe::App for RqemApp {
                         .strong()
                         .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
                 );
-                ui.add_space(10.0);
+                ui.add_space(6.0);
+                if self.profiles.len() > 1 {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vm_search)
+                            .hint_text("Filter VMs...")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(6.0);
+                }
 
-                for i in 0..self.profiles.len() {
+                let mut pending_settings: Option<usize> = None;
+                let mut pending_clone: Option<usize> = None;
+                let mut pending_remove: Option<usize> = None;
+                let mut pending_start: Option<usize> = None;
+                let mut pending_stop = false;
+                let mut pending_sort = false;
+                let q = self.vm_search.trim().to_ascii_lowercase();
+                let total_vms = self.profiles.len();
+
+                for i in 0..total_vms {
+                    if !q.is_empty() && !self.profiles[i].name.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
                     let is_sel = i == self.selected;
                     let fill = if is_sel {
                         Color32::from_rgb(0x20, 0x2C, 0x3E)
@@ -744,29 +951,120 @@ impl eframe::App for RqemApp {
                     if resp.clicked() && self.power == PowerState::PoweredOff {
                         self.selected = i;
                     }
+                    if resp.secondary_clicked() && self.power == PowerState::PoweredOff {
+                        self.selected = i;
+                    }
+                    let vm_disk = self.profiles[i].disk.clone();
+                    let vm_iso = self.profiles[i].cdrom.clone();
+                    let is_off = self.power == PowerState::PoweredOff;
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(190.0);
+                        if ui.button("Settings...          Ctrl+S").clicked() {
+                            pending_settings = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(is_off, egui::Button::new("Clone...             Ctrl+O"))
+                            .clicked()
+                        {
+                            pending_clone = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                is_off && total_vms > 1,
+                                egui::Button::new("Remove...            Del"),
+                            )
+                            .on_disabled_hover_text("Keep at least one VM profile")
+                            .clicked()
+                        {
+                            pending_remove = Some(i);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(is_off, egui::Button::new("Start (Power On)"))
+                            .clicked()
+                        {
+                            pending_start = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(!is_off && is_sel, egui::Button::new("Stop"))
+                            .clicked()
+                        {
+                            pending_stop = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                vm_disk.is_some(),
+                                egui::Button::new("Show Disk in Explorer"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(p) = &vm_disk {
+                                show_in_explorer(p);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                vm_iso.is_some(),
+                                egui::Button::new("Show ISO in Explorer"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(p) = &vm_iso {
+                                show_in_explorer(p);
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(total_vms > 1, egui::Button::new("Sort VMs (A-Z)"))
+                            .clicked()
+                        {
+                            pending_sort = true;
+                            ui.close_menu();
+                        }
+                    });
                     ui.add_space(4.0);
+                }
+
+                if let Some(i) = pending_settings {
+                    self.selected = i;
+                    self.open_settings(SettingsTab::General);
+                }
+                if let Some(i) = pending_clone {
+                    self.clone_vm(i);
+                }
+                if let Some(i) = pending_remove {
+                    self.remove_vm(i);
+                }
+                if let Some(i) = pending_start {
+                    self.selected = i;
+                    self.power_on();
+                }
+                if pending_stop {
+                    self.stop_running_vm();
+                }
+                if pending_sort {
+                    self.sort_vms();
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let count_txt = if self.profiles.len() == 1 {
-                        "1 VM".to_string()
+                        "1 VM · Right-click for menu".to_string()
                     } else {
-                        format!("{} VMs", self.profiles.len())
+                        format!("{} VMs · Right-click for menu", self.profiles.len())
                     };
                     ui.label(
                         RichText::new(count_txt)
-                            .size(11.5)
+                            .size(11.0)
                             .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
                     );
-                    if self.profiles.len() > 1 && self.power == PowerState::PoweredOff {
-                        ui.add_space(4.0);
-                        if ui.small_button("Remove Selected VM").clicked() {
-                            self.profiles.remove(self.selected);
-                            if self.selected >= self.profiles.len() {
-                                self.selected = self.profiles.len() - 1;
-                            }
-                        }
-                    }
                 });
             });
 
@@ -1071,186 +1369,484 @@ impl eframe::App for RqemApp {
             }
         }
 
-        // Settings Modal (centered, full controls + updater)
+        // Categorized Settings Modal (VirtualBox-style sidebar, real options only, OK/Cancel/Help)
         if self.show_settings {
+            if self.settings_draft.is_none() {
+                self.settings_draft = Some(self.profiles[self.selected].clone());
+            }
             let mut open = self.show_settings;
             let locked = self.power == PowerState::Running;
             let mut check_updates_clicked = false;
-            egui::Window::new("Settings")
+            let mut commit_changes = false;
+            let mut cancel_changes = false;
+            let win_title = format!(
+                "{} — Settings",
+                self.settings_draft
+                    .as_ref()
+                    .map(|d| d.name.as_str())
+                    .unwrap_or(&self.profiles[self.selected].name)
+            );
+            egui::Window::new(win_title)
+                .id(egui::Id::new("rqem_settings_modal"))
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(480.0, 380.0))
+                .fixed_size(Vec2::new(720.0, 470.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Virtual Machine").strong().size(14.0));
-                    ui.separator();
-                    let p = &mut self.profiles[self.selected];
-                    egui::Grid::new("settings_vm_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 10.0])
-                        .show(ui, |ui| {
-                            ui.label("VM Name");
-                            ui.add_enabled(
-                                !locked,
-                                egui::TextEdit::singleline(&mut p.name).desired_width(240.0),
+                    // Top bar with search
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(self.settings_tab.label())
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::from_rgb(0xF0, 0xF4, 0xF8)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_search)
+                                    .hint_text("Search settings...")
+                                    .desired_width(190.0),
                             );
-                            ui.end_row();
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
 
-                            ui.label("Acceleration");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                egui::ComboBox::from_id_salt("accel_combo")
-                                    .selected_text(match p.accel.as_str() {
-                                        "whpx" => "WHPX (Hardware)",
-                                        "tcg" => "TCG (Software)",
-                                        _ => "Auto (Prefer WHPX)",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut p.accel,
-                                            "auto".into(),
-                                            "Auto (Prefer WHPX)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut p.accel,
-                                            "whpx".into(),
-                                            "WHPX (Hardware)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut p.accel,
-                                            "tcg".into(),
-                                            "TCG (Software)",
-                                        );
-                                    });
-                            });
-                            ui.end_row();
-
-                            ui.label("Firmware");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut p.uefi, false, "SeaBIOS");
-                                    ui.selectable_value(&mut p.uefi, true, "UEFI (EDK II)");
-                                });
-                            });
-                            ui.end_row();
-
-                            if p.uefi {
-                                ui.label("UEFI NVRAM (VARS)");
-                                ui.add_enabled_ui(!locked, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(basename(&p.uefi_vars, "Volatile (RAM)"));
-                                        if ui.button("Browse...").clicked() {
-                                            if let Some(f) = rfd::FileDialog::new()
-                                                .add_filter("UEFI Vars", &["fd", "bin", "vars"])
-                                                .pick_file()
-                                            {
-                                                p.uefi_vars = Some(f);
-                                            }
+                    let body_h = 370.0;
+                    let search_q = self.settings_search.trim().to_ascii_lowercase();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), body_h),
+                        egui::Layout::left_to_right(egui::Align::TOP),
+                        |ui| {
+                            // Left category rail
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(0x12, 0x15, 0x1B))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x2A, 0x34)))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::same(6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(156.0);
+                                    ui.set_min_height(body_h - 14.0);
+                                    for tab in SettingsTab::ALL {
+                                        let matches_search = search_q.is_empty()
+                                            || tab.keywords().contains(&search_q)
+                                            || tab.label().to_ascii_lowercase().contains(&search_q);
+                                        if !matches_search {
+                                            continue;
                                         }
-                                        if p.uefi_vars.is_some() && ui.button("Clear").clicked() {
-                                            p.uefi_vars = None;
+                                        let selected = self.settings_tab == tab;
+                                        let bg = if selected {
+                                            Color32::from_rgb(0x1D, 0x4E, 0xD8)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let text_col = if selected {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(0xC9, 0xD1, 0xD9)
+                                        };
+                                        let resp = egui::Frame::none()
+                                            .fill(bg)
+                                            .rounding(Rounding::same(5.0))
+                                            .inner_margin(egui::Margin::symmetric(8.0, 7.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(tab.tag())
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(if selected {
+                                                                Color32::from_rgb(0xDB, 0xEA, 0xFE)
+                                                            } else {
+                                                                Color32::from_rgb(0xE8, 0x6A, 0x2C)
+                                                            }),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(tab.label())
+                                                            .size(12.5)
+                                                            .color(text_col),
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        if resp.clicked() {
+                                            self.settings_tab = tab;
                                         }
-                                    });
-                                });
-                                ui.end_row();
-                            }
-
-                            ui.label("Memory");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.horizontal(|ui| {
-                                    for mb in [512u64, 1024, 2048, 4096] {
-                                        ui.selectable_value(
-                                            &mut p.memory_mib,
-                                            mb,
-                                            format!("{mb} MB"),
-                                        );
+                                        ui.add_space(2.0);
                                     }
                                 });
-                            });
-                            ui.end_row();
 
-                            ui.label("Network (SLIRP NAT)");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.checkbox(
-                                    &mut p.net,
-                                    "VirtIO-Net (10.0.2.15, GW 10.0.2.2, DNS 10.0.2.3)",
-                                );
-                            });
-                            ui.end_row();
+                            ui.add_space(12.0);
 
-                            ui.label("Audio (AC97)");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.checkbox(&mut p.audio, "Intel AC97 (cpal / WASAPI)");
-                            });
-                            ui.end_row();
+                            // Right panel content
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_content_scroll")
+                                .max_height(body_h - 6.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if let Some(p) = &mut self.settings_draft {
+                                        match self.settings_tab {
+                                            SettingsTab::General => {
+                                                ui.label(RichText::new("Identity").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                egui::Grid::new("gen_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 10.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("VM Name");
+                                                        ui.add_enabled(
+                                                            !locked,
+                                                            egui::TextEdit::singleline(&mut p.name)
+                                                                .desired_width(300.0),
+                                                        );
+                                                        ui.end_row();
 
-                            ui.label("Diagnostics");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.checkbox(&mut p.verbose, "Verbose VM exit logging");
-                            });
-                            ui.end_row();
-                        });
+                                                        ui.label("Icon Badge");
+                                                        ui.add_enabled_ui(!locked, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                for badge in ["VM", "LNX", "WIN", "EFI", "ISO"] {
+                                                                    ui.selectable_value(
+                                                                        &mut p.badge,
+                                                                        badge,
+                                                                        badge,
+                                                                    );
+                                                                }
+                                                            });
+                                                        });
+                                                        ui.end_row();
 
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Updates").strong().size(14.0));
+                                                        ui.label("Description");
+                                                        ui.add_enabled(
+                                                            !locked,
+                                                            egui::TextEdit::multiline(&mut p.description)
+                                                                .desired_width(300.0)
+                                                                .desired_rows(4)
+                                                                .hint_text("Optional notes for this VM..."),
+                                                        );
+                                                        ui.end_row();
+                                                    });
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Tip: Right-click any VM in the sidebar to clone, remove, start, or reveal its disk in Explorer.",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                                );
+                                            }
+                                            SettingsTab::System => {
+                                                ui.label(RichText::new("Motherboard & Memory").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                egui::Grid::new("sys_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 10.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Base Memory");
+                                                        ui.add_enabled_ui(!locked, |ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.add(
+                                                                    egui::Slider::new(&mut p.memory_mib, 128..=8192)
+                                                                        .step_by(128.0)
+                                                                        .suffix(" MB"),
+                                                                );
+                                                                ui.horizontal(|ui| {
+                                                                    for mb in [512u64, 1024, 2048, 4096] {
+                                                                        ui.selectable_value(
+                                                                            &mut p.memory_mib,
+                                                                            mb,
+                                                                            format!("{mb} MB"),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            });
+                                                        });
+                                                        ui.end_row();
+
+                                                        ui.label("Processors");
+                                                        ui.label("1 vCPU (SMP >1 not yet supported)");
+                                                        ui.end_row();
+
+                                                        ui.label("Acceleration");
+                                                        ui.add_enabled_ui(!locked, |ui| {
+                                                            egui::ComboBox::from_id_salt("accel_combo")
+                                                                .selected_text(match p.accel.as_str() {
+                                                                    "whpx" => "WHPX (Hardware)",
+                                                                    "tcg" => "TCG (Software)",
+                                                                    _ => "Auto (Prefer WHPX)",
+                                                                })
+                                                                .show_ui(ui, |ui| {
+                                                                    ui.selectable_value(&mut p.accel, "auto".into(), "Auto (Prefer WHPX)");
+                                                                    ui.selectable_value(&mut p.accel, "whpx".into(), "WHPX (Hardware)");
+                                                                    ui.selectable_value(&mut p.accel, "tcg".into(), "TCG (Software)");
+                                                                });
+                                                        });
+                                                        ui.end_row();
+
+                                                        ui.label("Firmware");
+                                                        ui.add_enabled_ui(!locked, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.selectable_value(&mut p.uefi, false, "SeaBIOS (Legacy)");
+                                                                ui.selectable_value(&mut p.uefi, true, "UEFI (EDK II)");
+                                                            });
+                                                        });
+                                                        ui.end_row();
+
+                                                        if p.uefi {
+                                                            ui.label("UEFI NVRAM (VARS)");
+                                                            ui.add_enabled_ui(!locked, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(basename(&p.uefi_vars, "Volatile (RAM)"));
+                                                                    if ui.button("Browse...").clicked() {
+                                                                        if let Some(f) = rfd::FileDialog::new()
+                                                                            .add_filter("UEFI Vars", &["fd", "bin", "vars"])
+                                                                            .pick_file()
+                                                                        {
+                                                                            p.uefi_vars = Some(f);
+                                                                        }
+                                                                    }
+                                                                    if p.uefi_vars.is_some() && ui.button("Clear").clicked() {
+                                                                        p.uefi_vars = None;
+                                                                    }
+                                                                });
+                                                            });
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            }
+                                            SettingsTab::Storage => {
+                                                ui.label(RichText::new("VirtIO 1.0 Storage (PCI 00:05.0)").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                egui::Grid::new("stor_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 12.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Boot Disk");
+                                                        ui.vertical(|ui| {
+                                                            ui.label(basename(&p.disk, "No disk attached"));
+                                                            ui.horizontal(|ui| {
+                                                                if ui.add_enabled(!locked, egui::Button::new("Browse...")).clicked() {
+                                                                    if let Some(f) = rfd::FileDialog::new()
+                                                                        .set_title("Select Boot Disk Image")
+                                                                        .add_filter("Disk images", &["qcow2", "qcow", "vdi", "vmdk", "vhd", "vhdx", "img", "raw"])
+                                                                        .add_filter("All files", &["*"])
+                                                                        .pick_file()
+                                                                    {
+                                                                        p.disk = Some(f);
+                                                                    }
+                                                                }
+                                                                if let Some(path) = p.disk.clone() {
+                                                                    if ui.add_enabled(!locked, egui::Button::new("Clear")).clicked() {
+                                                                        p.disk = None;
+                                                                    }
+                                                                    if ui.button("Show in Explorer").clicked() {
+                                                                        show_in_explorer(&path);
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+                                                        ui.end_row();
+
+                                                        ui.label("CD/DVD Drive");
+                                                        ui.vertical(|ui| {
+                                                            ui.label(basename(&p.cdrom, "No ISO attached"));
+                                                            ui.horizontal(|ui| {
+                                                                if ui.add_enabled(!locked, egui::Button::new("Browse...")).clicked() {
+                                                                    if let Some(f) = rfd::FileDialog::new()
+                                                                        .set_title("Select CD-ROM ISO")
+                                                                        .add_filter("ISO images", &["iso"])
+                                                                        .add_filter("All files", &["*"])
+                                                                        .pick_file()
+                                                                    {
+                                                                        p.cdrom = Some(f);
+                                                                    }
+                                                                }
+                                                                if let Some(path) = p.cdrom.clone() {
+                                                                    if ui.add_enabled(!locked, egui::Button::new("Clear")).clicked() {
+                                                                        p.cdrom = None;
+                                                                    }
+                                                                    if ui.button("Show in Explorer").clicked() {
+                                                                        show_in_explorer(&path);
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+                                                        ui.end_row();
+                                                    });
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new("Supported formats: QCOW2, VirtualBox VDI, VMware VMDK (monolithicSparse), Hyper-V VHD/VHDX, and raw.")
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                                );
+                                            }
+                                            SettingsTab::Display => {
+                                                ui.label(RichText::new("Graphics Controller").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                egui::Grid::new("disp_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 10.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Adapter");
+                                                        ui.label("Bochs VBE Standard VGA (PCI 00:01.0)");
+                                                        ui.end_row();
+                                                        ui.label("Video Memory");
+                                                        ui.label("16 MiB (BAR0 0x8000_0000)");
+                                                        ui.end_row();
+                                                        ui.label("Modes");
+                                                        ui.label("80x25 Text + 16/32bpp Linear Framebuffer");
+                                                        ui.end_row();
+                                                    });
+                                            }
+                                            SettingsTab::Audio => {
+                                                ui.label(RichText::new("Audio Device").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.checkbox(&mut p.audio, "Enable Intel AC97 Audio (PCI 00:03.0)");
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Host backend: cpal / WASAPI with automatic null-sink fallback.")
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                                );
+                                            }
+                                            SettingsTab::Network => {
+                                                ui.label(RichText::new("Network Adapter").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.checkbox(&mut p.net, "Enable VirtIO-Net (PCI 00:02.0) — SLIRP NAT");
+                                                });
+                                                ui.add_space(8.0);
+                                                egui::Grid::new("net_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 8.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Guest IP (DHCP)");
+                                                        ui.label("10.0.2.15 / 24");
+                                                        ui.end_row();
+                                                        ui.label("Gateway");
+                                                        ui.label("10.0.2.2");
+                                                        ui.end_row();
+                                                        ui.label("DNS Proxy");
+                                                        ui.label("10.0.2.3");
+                                                        ui.end_row();
+                                                        ui.label("Driver");
+                                                        ui.label("Pure-Rust smoltcp (no TAP driver required)");
+                                                        ui.end_row();
+                                                    });
+                                            }
+                                            SettingsTab::Serial => {
+                                                ui.label(RichText::new("Serial Port & Diagnostics").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                egui::Grid::new("ser_grid")
+                                                    .num_columns(2)
+                                                    .spacing([18.0, 8.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("COM1 UART");
+                                                        ui.label("16550A at 0x3F8 (IRQ 4 / GSI 4, ACPI SPCR)");
+                                                        ui.end_row();
+                                                    });
+                                                ui.add_space(10.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.checkbox(&mut p.verbose, "Enable verbose VM exit logging");
+                                                });
+                                            }
+                                            SettingsTab::Updates => {
+                                                ui.label(RichText::new("Software Updates").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                ui.label(format!("Installed version: v{APP_VERSION}"));
+                                                ui.add_space(8.0);
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !matches!(self.update_status, UpdateStatus::Checking),
+                                                            egui::Button::new("Check for Updates"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        check_updates_clicked = true;
+                                                    }
+                                                    if ui.button("Open Releases Page").clicked() {
+                                                        open_url(RELEASES_URL);
+                                                    }
+                                                });
+                                                ui.add_space(8.0);
+                                                match &self.update_status {
+                                                    UpdateStatus::Idle => {
+                                                        ui.label(
+                                                            RichText::new("Checks GitHub Releases silently in the background.")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                                        );
+                                                    }
+                                                    UpdateStatus::Checking => {
+                                                        ui.label("Checking GitHub Releases...");
+                                                    }
+                                                    UpdateStatus::UpToDate(v) => {
+                                                        ui.colored_label(
+                                                            Color32::from_rgb(0x3F, 0xB9, 0x50),
+                                                            format!("You are up to date (latest: {v})."),
+                                                        );
+                                                    }
+                                                    UpdateStatus::Available { tag, url } => {
+                                                        ui.horizontal(|ui| {
+                                                            ui.colored_label(
+                                                                Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                                                                format!("New release available: {tag}"),
+                                                            );
+                                                            if ui.button("Download Update").clicked() {
+                                                                open_url(url);
+                                                            }
+                                                        });
+                                                    }
+                                                    UpdateStatus::Error(e) => {
+                                                        ui.colored_label(
+                                                            Color32::from_rgb(0xF8, 0x71, 0x71),
+                                                            format!("Update check failed: {e}"),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                        },
+                    );
+
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Current version: v{APP_VERSION}"));
+                    ui.add_space(4.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Help").clicked() {
+                            open_url(WEBSITE_URL);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_changes = true;
+                        }
                         if ui
-                            .add_enabled(
-                                !matches!(self.update_status, UpdateStatus::Checking),
-                                egui::Button::new("Check for Updates"),
+                            .add(
+                                egui::Button::new(RichText::new("  OK  ").color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(0x25, 0x63, 0xEB)),
                             )
                             .clicked()
                         {
-                            check_updates_clicked = true;
-                        }
-                        if ui.button("Open Releases").clicked() {
-                            open_url(RELEASES_URL);
-                        }
-                    });
-                    match &self.update_status {
-                        UpdateStatus::Idle => {}
-                        UpdateStatus::Checking => {
-                            ui.label("Checking GitHub Releases...");
-                        }
-                        UpdateStatus::UpToDate(v) => {
-                            ui.colored_label(
-                                Color32::from_rgb(0x3F, 0xB9, 0x50),
-                                format!("You are up to date (latest: {v})."),
-                            );
-                        }
-                        UpdateStatus::Available { tag, url } => {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    Color32::from_rgb(0xF5, 0x9E, 0x0B),
-                                    format!("New release available: {tag}"),
-                                );
-                                if ui.button("Download Update").clicked() {
-                                    open_url(url);
-                                }
-                            });
-                        }
-                        UpdateStatus::Error(e) => {
-                            ui.colored_label(
-                                Color32::from_rgb(0xF8, 0x71, 0x71),
-                                format!("Update check failed: {e}"),
-                            );
-                        }
-                    }
-
-                    ui.add_space(12.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.show_settings = false;
+                            commit_changes = true;
                         }
                     });
                 });
+
             if check_updates_clicked {
                 self.start_update_check();
             }
-            if !open {
+            if commit_changes {
+                if let Some(draft) = self.settings_draft.take() {
+                    self.profiles[self.selected] = draft;
+                }
+                self.show_settings = false;
+            } else if cancel_changes || !open {
+                self.settings_draft = None;
                 self.show_settings = false;
             }
         }
@@ -1308,7 +1904,7 @@ impl eframe::App for RqemApp {
                         if ui.button("Check Updates").clicked() {
                             check_updates_clicked = true;
                             self.show_about = false;
-                            self.show_settings = true;
+                            self.open_settings(SettingsTab::Updates);
                         }
                     });
                     ui.add_space(8.0);
@@ -1460,6 +2056,7 @@ mod tests {
         let p = VmProfile {
             name: "Test".into(),
             badge: "VM",
+            description: "notes".into(),
             disk: Some(PathBuf::from("a.qcow2")),
             cdrom: None,
             memory_mib: 2048,

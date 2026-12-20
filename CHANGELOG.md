@@ -2,6 +2,21 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.13.0] - 2026-12-20
+
+### Added
+- **Multi-format disk image support (`rqem-block`):**
+  - VirtualBox `.vdi` (v1.1 fixed and dynamic images, read/write with on-write block allocation).
+  - VMware `.vmdk` (`monolithicSparse` `KDMV` images, read/write with two-level GD/GT lookup and on-write grain allocation; split text-descriptor VMDKs return a clear error).
+  - Microsoft `.vhd` (fixed and dynamic images, read/write with on-write block allocation, sector bitmap updates, and trailing footer preservation).
+  - Microsoft `.vhdx` (region/metadata/BAT parser for reading fixed & dynamic images and writing to already-allocated payload blocks).
+- **Categorized Settings modal (`rqem-ui`):** VirtualBox-style left sidebar (General, System, Storage, Display, Audio, Network, Serial & Logs, Updates) with a **Search settings...** filter and draft **OK / Cancel / Help** controls.
+- **VM sidebar right-click context menu & shortcuts (`rqem-ui`):** Settings (`Ctrl+S`), Clone (`Ctrl+O`), Remove (`Del`), Start, Stop, Show Disk/ISO in Explorer, Sort VMs (A–Z), plus a VM filter box when multiple VMs exist.
+
+### Fixed
+- Hidden flashing console windows on Windows (`CREATE_NO_WINDOW`) when running `curl.exe` update checks, opening links, or revealing files in Explorer.
+- Triggered periodic repaint while checking for updates so results appear immediately without moving the mouse.
+
 ## [0.12.0] - 2026-12-20
 
 ### Changed
