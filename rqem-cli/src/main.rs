@@ -636,6 +636,18 @@ fn should_show_launcher(args: &[String]) -> bool {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // Write panics to %APPDATA%\RQEM\crash.log so GUI-subsystem release builds
+    // never vanish silently if a panic occurs.
+    std::panic::set_hook(Box::new(|info| {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("RQEM");
+        let _ = std::fs::create_dir_all(&base);
+        let msg = format!("{info}\n");
+        let _ = std::fs::write(base.join("crash.log"), &msg);
+        eprintln!("[rqem] PANIC: {msg}");
+    }));
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // Release builds are GUI-subsystem (no console): re-attach to the
     // parent console (PowerShell/terminal) when console flags are used,
@@ -700,14 +712,11 @@ async fn main() -> ExitCode {
         let (tx, rx) = std::sync::mpsc::channel::<rqem_ui::VmConfig>();
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<rqem_ui::VmEvent>();
         let gui_waiter = gui.clone();
-        let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel_handle = Arc::new(AtomicU64::new(0));
-        let vcpu_join = Arc::new(Mutex::new(None));
         let slirp_join = Arc::new(Mutex::new(None));
         let stop_bg = Arc::clone(&stop);
         let cancel_bg = Arc::clone(&cancel_handle);
-        let vcpu_bg = Arc::clone(&vcpu_join);
         let slirp_bg = Arc::clone(&slirp_join);
         let (whpx_ok, _) = whpx_available();
         let accel_label = if whpx_ok {
@@ -736,6 +745,9 @@ async fn main() -> ExitCode {
                     verbose: vm.verbose,
                     ..Default::default()
                 };
+                let mut vcpu_thread: Option<
+                    std::thread::JoinHandle<Result<rqem_accel::RunStats, String>>,
+                > = None;
                 let built = build_machine(&cfg2, &gui_waiter, &stop_bg).and_then(|bm| {
                     let BuiltMachine {
                         machine,
@@ -761,7 +773,7 @@ async fn main() -> ExitCode {
                         ..Default::default()
                     };
                     let cancel_clear = Arc::clone(&cancel_bg);
-                    let join = handle.spawn_blocking(move || {
+                    let t = std::thread::spawn(move || {
                         struct ClearOnDrop(Arc<AtomicU64>);
                         impl Drop for ClearOnDrop {
                             fn drop(&mut self) {
@@ -770,9 +782,24 @@ async fn main() -> ExitCode {
                         }
                         let _clear = ClearOnDrop(cancel_clear);
                         let mut machine = machine;
-                        backend.run(&mut machine, &opts)
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.run(&mut machine, &opts)
+                        }));
+                        match res {
+                            Ok(r) => r,
+                            Err(payload) => {
+                                let msg = payload
+                                    .downcast_ref::<&str>()
+                                    .copied()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(|s| s.as_str())
+                                    })
+                                    .unwrap_or("unknown panic");
+                                Err(format!("internal vCPU panic: {msg}"))
+                            }
+                        }
                     });
-                    *vcpu_bg.lock().unwrap() = Some(join);
+                    vcpu_thread = Some(t);
                     let _ = ev_tx.send(rqem_ui::VmEvent::Running);
                     Ok(())
                 });
@@ -782,19 +809,17 @@ async fn main() -> ExitCode {
                     let _ = ev_tx.send(rqem_ui::VmEvent::Error(e));
                     had_error = true;
                 }
-                let vcpu_handle = vcpu_bg.lock().unwrap().take();
-                if let Some(j) = vcpu_handle {
-                    match handle.block_on(j) {
+                if let Some(t) = vcpu_thread {
+                    match t.join() {
                         Ok(Ok(_)) => {}
                         Ok(Err(e)) => {
                             eprintln!("[rqem] launcher VM exited with error: {e}");
-                            let _ = ev_tx.send(rqem_ui::VmEvent::Error(e.to_string()));
+                            let _ = ev_tx.send(rqem_ui::VmEvent::Error(e));
                             had_error = true;
                         }
-                        Err(e) => {
-                            let msg = format!("vCPU task failed: {e}");
-                            eprintln!("[rqem] {msg}");
-                            let _ = ev_tx.send(rqem_ui::VmEvent::Error(msg));
+                        Err(_) => {
+                            let _ = ev_tx
+                                .send(rqem_ui::VmEvent::Error("vCPU thread panicked".to_string()));
                             had_error = true;
                         }
                     }
@@ -825,10 +850,6 @@ async fn main() -> ExitCode {
             rqem_accel::whpx::cancel_partition(ch);
         }
         let _ = launcher_thread.join();
-        let vcpu_handle = vcpu_join.lock().unwrap().take();
-        if let Some(j) = vcpu_handle {
-            let _ = j.await;
-        }
         let slirp_handle = slirp_join.lock().unwrap().take();
         if let Some(j) = slirp_handle {
             let _ = j.join();

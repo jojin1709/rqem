@@ -430,7 +430,8 @@ impl MmioDevice for VgaFbBar {
         let i = off as usize;
         let n = (size as usize).min(8);
         if i < st.vbe_fb.len() {
-            tmp[..n].copy_from_slice(&st.vbe_fb[i..(i + n).min(st.vbe_fb.len())]);
+            let take = n.min(st.vbe_fb.len() - i);
+            tmp[..take].copy_from_slice(&st.vbe_fb[i..i + take]);
         }
         u64::from_le_bytes(tmp)
     }
@@ -439,7 +440,7 @@ impl MmioDevice for VgaFbBar {
         let i = off as usize;
         if i < st.vbe_fb.len() {
             let bytes = val.to_le_bytes();
-            let n = (size as usize).min(st.vbe_fb.len() - i);
+            let n = (size as usize).min(8).min(st.vbe_fb.len() - i);
             st.vbe_fb[i..i + n].copy_from_slice(&bytes[..n]);
             st.dirty = true;
         }
@@ -486,24 +487,27 @@ impl MmioDevice for VgaLegacyWindow {
     fn mmio_read(&mut self, gpa: u64, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
         let st = self.state.lock().unwrap();
         let mut tmp = [0u8; 8];
-        let n = size as usize;
+        let n = (size as usize).min(8);
         match gpa {
             0xB8000..0xC0000 => {
                 let i = (gpa - 0xB8000) as usize;
                 if i < st.text_ram.len() {
-                    tmp[..n].copy_from_slice(&st.text_ram[i..(i + n).min(st.text_ram.len())]);
+                    let take = n.min(st.text_ram.len() - i);
+                    tmp[..take].copy_from_slice(&st.text_ram[i..i + take]);
                 }
             }
             0xB0000..0xB8000 => {
                 let i = (gpa - 0xB0000) as usize;
                 if i < st.text_ram.len() {
-                    tmp[..n].copy_from_slice(&st.text_ram[i..(i + n).min(st.text_ram.len())]);
+                    let take = n.min(st.text_ram.len() - i);
+                    tmp[..take].copy_from_slice(&st.text_ram[i..i + take]);
                 }
             }
             _ => {
                 let i = (gpa - 0xA0000) as usize;
                 if i < st.vbe_fb.len() {
-                    tmp[..n].copy_from_slice(&st.vbe_fb[i..(i + n).min(st.vbe_fb.len())]);
+                    let take = n.min(st.vbe_fb.len() - i);
+                    tmp[..take].copy_from_slice(&st.vbe_fb[i..i + take]);
                 }
             }
         }
