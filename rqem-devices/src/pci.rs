@@ -899,7 +899,8 @@ mod tests {
         assert_eq!(&buf, b"DATA");
         assert_eq!(ctx.mem.read_uint(0x4000, 1).unwrap(), 0, "status OK");
         assert_eq!(ctx.mem.read_uint(0x1202, 2).unwrap(), 1, "used.idx");
-        // ISR ack + INTx raised on IRQ10.
+        // INTx raised on IRQ10 -> CPU acknowledges -> ISR read clears & deasserts INTx -> EOI.
+        assert_eq!(ctx.irq.acknowledge(), Some((10, 0x72))); // slave PIC base 0x70 + line 2
         assert_eq!(
             bus.mmio_dispatch(bar + 0x2000, 1, None, &mut ctx).unwrap(),
             1
@@ -908,7 +909,6 @@ mod tests {
             bus.mmio_dispatch(bar + 0x2000, 1, None, &mut ctx).unwrap(),
             0
         );
-        assert_eq!(ctx.irq.acknowledge(), Some((10, 0x72))); // slave PIC base 0x70 + line 2
         ctx.irq.eoi_generic();
 
         // WRITE sector 128 (guest offset 64 KiB, unallocated -> COW alloc)

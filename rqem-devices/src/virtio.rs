@@ -557,13 +557,14 @@ fn merge_u64(cur: u64, off: u64, size: u8, val: u64) -> u64 {
 }
 
 impl rqem_core::MmioDevice for VirtioBlkPci {
-    fn mmio_read(&mut self, off: u64, size: u8, _ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
+    fn mmio_read(&mut self, off: u64, size: u8, ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
         match off {
             0x0000..0x1000 => self.common_read(off, size),
             0x2000..0x3000 => {
                 let v = self.isr_pending as u64 & lane_mask(size);
                 if off == 0x2000 {
                     self.isr_pending = 0; // ISR read acknowledges
+                    ctx.irq.lower(self.irq_line);
                 }
                 v
             }
@@ -955,13 +956,14 @@ impl VirtioNetPci {
 }
 
 impl rqem_core::MmioDevice for VirtioNetPci {
-    fn mmio_read(&mut self, off: u64, size: u8, _ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
+    fn mmio_read(&mut self, off: u64, size: u8, ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
         match off {
             0x0000..0x1000 => self.common_read(off, size),
             0x3000..0x4000 => {
                 let v = self.isr_pending as u64 & lane_mask(size);
                 if off == 0x3000 {
                     self.isr_pending = 0;
+                    ctx.irq.lower(self.irq_line);
                 }
                 v
             }

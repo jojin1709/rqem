@@ -6,6 +6,7 @@
 //! from C FFI and from QEMU's Big QEMU Lock: all state is owned by
 //! [`Machine`] and mutated only on the vCPU thread.
 
+pub mod acpi;
 pub mod bus;
 pub mod error;
 pub mod irq;

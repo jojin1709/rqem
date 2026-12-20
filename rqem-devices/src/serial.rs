@@ -71,17 +71,28 @@ impl Serial16550 {
         }
         v
     }
+    fn sync_irq(&self, ctx: &mut BusCtx<'_>) {
+        let pending = (self.ier & 0x01 != 0 && !self.input.lock().unwrap().is_empty())
+            || (self.ier & 0x02 != 0 && self.thr_empty_pending);
+        if pending {
+            ctx.irq.raise(4);
+        } else {
+            ctx.irq.lower(4);
+        }
+    }
 }
 
 impl PioDevice for Serial16550 {
-    fn pio_read(&mut self, _port: u16, _size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
+    fn pio_read(&mut self, _port: u16, _size: u8, ctx: &mut BusCtx<'_>) -> u64 {
         let off = _port & 7;
         let v: u8 = match off {
             0 => {
                 if self.dlab() {
                     (self.divisor & 0xFF) as u8
                 } else {
-                    self.input.lock().unwrap().pop_front().unwrap_or(0)
+                    let b = self.input.lock().unwrap().pop_front().unwrap_or(0);
+                    self.sync_irq(ctx);
+                    b
                 }
             }
             1 => {
@@ -101,6 +112,7 @@ impl PioDevice for Serial16550 {
                     base | 0x04
                 } else if self.thr_empty_pending && self.ier & 0x02 != 0 {
                     self.thr_empty_pending = false;
+                    self.sync_irq(ctx);
                     base | 0x02
                 } else if has_rx {
                     base | 0x04
@@ -144,16 +156,10 @@ impl PioDevice for Serial16550 {
                     self.divisor = (self.divisor & 0x00FF) | ((v as u16) << 8);
                 } else {
                     self.ier = v;
-                    // Enabling RX interrupts with data already queued must
-                    // assert IRQ4 immediately (Linux serial core relies on
-                    // the IIR poll too, but be prompt).
-                    if v & 0x01 != 0 && !self.input.lock().unwrap().is_empty() {
-                        ctx.irq.raise(4);
-                    }
                     if v & 0x02 != 0 {
                         self.thr_empty_pending = true;
-                        ctx.irq.raise(4);
                     }
+                    self.sync_irq(ctx);
                 }
             }
             2 => {
@@ -162,6 +168,7 @@ impl PioDevice for Serial16550 {
                 if v & 0x02 != 0 {
                     self.input.lock().unwrap().clear();
                 }
+                self.sync_irq(ctx);
             }
             3 => self.lcr = v,
             4 => self.mcr = v,
@@ -172,14 +179,7 @@ impl PioDevice for Serial16550 {
     }
 
     fn tick(&mut self, ctx: &mut BusCtx<'_>) {
-        // Host stdin arrives asynchronously; surface RX-ready as IRQ4 here
-        // (the backend loop ticks devices between exits / on watchdog
-        // cancels, so latency is bounded by the 10 ms watchdog cadence).
-        if (self.ier & 0x01 != 0 && !self.input.lock().unwrap().is_empty())
-            || (self.ier & 0x02 != 0 && self.thr_empty_pending)
-        {
-            ctx.irq.raise(4);
-        }
+        self.sync_irq(ctx);
     }
 }
 

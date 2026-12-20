@@ -2,6 +2,19 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.7.0] - 2026-12-18
+
+### Added
+- Pure-Rust ACPI 2.0+ table generation (`rqem-core/src/acpi.rs`): **RSDP**, **RSDT**, **XSDT**, **FADT**, **FACS**, **DSDT**, and **MADT** (1 LAPIC ID 0, 1 IOAPIC at `0xFEC0_0000` GSI base 0, ISOs for `IRQ0->GSI2` and level-triggered `IRQ9/10/11`).
+- ACPI discovery across all boot paths: `etc/acpi/rsdp`, `etc/acpi/tables`, and `etc/table-loader` in `FwCfg` (`0x510..0x51C`) plus `AcpiPmIo` (`0x600..0x640`) for SeaBIOS & EDK II, and direct BIOS-window placement (`0x000E_0000` / `0x000E_1000`) for `--kernel` boot.
+- Functional Intel 82093AA IOAPIC (`IoApicState` in `rqem-core/src/irq.rs` + `IoApic` in `rqem-devices/src/ioapic.rs`) with 24 RTEs, edge/level trigger modes, polarity, destination APIC ID (`0` / `0xFF`), delivery mode, Remote IRR, and EOI re-delivery.
+- WHPX integration test `alpine_linux_discovers_acpi_and_uses_ioapic_whpx` verifying Linux ACPI MADT/IOAPIC discovery and `IO-APIC` routed interrupts in `/proc/interrupts`.
+
+### Fixed
+- PIT `IRQ0` (`Pit8254::tick`) now pulses `lower(0); raise(0)` so edge-triggered IOAPIC (`GSI 2`) sees a rising edge on every timer tick.
+- `Serial16550` (`IRQ4`) now syncs pin level (`raise(4)` / `lower(4)`) on `RBR`/`IIR`/`IER`/`FCR` and `tick()` so edge-triggered IOAPIC (`GSI 4`) delivers serial RX interrupts reliably.
+- `VirtioBlkPci` and `VirtioNetPci` now deassert their `INTx` lines (`lower(irq_line)`) on `ISR` reads for level-triggered IOAPIC compatibility.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

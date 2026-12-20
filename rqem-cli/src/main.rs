@@ -263,19 +263,19 @@ fn build_machine(
     );
     // One PCI bus behind CF8/CFC, ECAM, and the MMIO aperture router.
     let pci_bus = Arc::new(Mutex::new(rqem_devices::PciBus::new()));
-    if cfg.uefi || cfg.uefi_code.is_some() {
-        pci_bus.lock().unwrap().add_piix4_pm();
-        machine.register_pio(
-            0x600,
-            0x40,
-            Box::new(rqem_devices::pci::AcpiPmIo::default()),
-        );
-        machine.register_pio(
-            0x510,
-            12,
-            Box::new(rqem_devices::FwCfg::new(ram_bytes as u64)),
-        );
-    }
+    // PIIX4 PM (00:01.3), ACPI PM timer (0x600..0x640), and QEMU fw_cfg
+    // (with e820 + ACPI table-loader) are exposed for both SeaBIOS and UEFI.
+    pci_bus.lock().unwrap().add_piix4_pm();
+    machine.register_pio(
+        0x600,
+        0x40,
+        Box::new(rqem_devices::pci::AcpiPmIo::default()),
+    );
+    machine.register_pio(
+        0x510,
+        12,
+        Box::new(rqem_devices::FwCfg::new(ram_bytes as u64)),
+    );
     machine.register_pio(
         0xCF8,
         8,
@@ -404,6 +404,15 @@ fn build_machine(
                 loaded.initrd_addr,
             );
         }
+        // Place ACPI tables in the BIOS scan window (0xE0000..0xFFFFF) for
+        // direct --kernel boot where no firmware loader runs.
+        let acpi = rqem_core::acpi::build_acpi_bundle(0x000E_1000);
+        machine
+            .write_ram(rqem_core::acpi::ACPI_RSDP_BIOS_GPA, &acpi.rsdp)
+            .map_err(|e| format!("writing ACPI RSDP: {e}"))?;
+        machine
+            .write_ram(0x000E_1000, &acpi.tables)
+            .map_err(|e| format!("writing ACPI tables: {e}"))?;
         rqem_core::EntryPoint::Linux(loaded.entry)
     } else {
         if cfg.initrd.is_some() {
