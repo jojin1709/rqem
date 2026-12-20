@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>RQEM: Pure-Rust x86_64 VMM for Windows</title>
-  <meta name="description" content="RQEM (Rust Quick Emulator) is a pure-Rust x86_64 VMM and emulator for Windows with WHPX acceleration, VirtIO devices, SLIRP NAT, and a native VM launcher." />
+  <meta name="description" content="RQEM (Rust Quick Emulator) v0.12.0 is a pure-Rust x86_64 VMM for Windows with WHPX acceleration, SeaBIOS + EDK II UEFI, ACPI 2.0+ & IOAPIC, hardened QCOW2, SLIRP NAT, and an eframe/egui VM launcher." />
   <link rel="icon" type="image/png" href="./assets/logo.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -37,10 +37,10 @@
           <div>
             <div class="hero__mark">
               <img src="./assets/logo.png" alt="RQEM emblem" width="52" height="52" />
-              <span class="hero__ver">Rust Quick Emulator v0.1.0</span>
+              <span class="hero__ver">Rust Quick Emulator v0.12.0</span>
             </div>
             <h1 class="hero__head">Pure-Rust x86_64 virtualization on Windows.</h1>
-            <p class="hero__lead">Boot real Linux kernels under WHPX with zero C dependencies.</p>
+            <p class="hero__lead">Boot real Linux kernels and UEFI apps under WHPX with ACPI, IOAPIC, hardened QCOW2, and zero C dependencies.</p>
             <div class="hero__actions">
               <a class="key key--primary" href="https://github.com/jojin1709/rqem/releases/latest">Download RQEM-Setup.exe</a>
               <div class="cmd-chip">
@@ -74,7 +74,8 @@ RQEM_BOOT_OK</code></pre>
 <span class="token">00:00.0</span> Host bridge: Intel 440FX
 <span class="token">00:01.0</span> VGA compatible: Bochs VBE (FB BAR0=0x80000000)
 <span class="token">00:02.0</span> VirtIO 1.0 net: mac=52:54:00:12:34:56 (BAR0=0x81010000)
-<span class="token">00:03.0</span> Audio: Intel AC97 (cpal host sink, IO=0xe000)</code></pre>
+<span class="token">00:03.0</span> Audio: Intel AC97 (cpal host sink, IO=0xe000)
+<span class="token">00:05.0</span> VirtIO 1.0 blk: EDK II VirtioBlkDxe + BOOTX64.EFI verified</code></pre>
             </div>
             <div class="panel" id="hero-net" role="tabpanel" aria-labelledby="htab-net" hidden>
               <pre><code><span class="comment"># Pure-Rust userspace NAT (zero TAP driver required)</span>
@@ -89,15 +90,15 @@ RQEM_BOOT_OK</code></pre>
         <div class="stats" aria-label="Project facts">
           <div>
             <div class="stat__val">8</div>
-            <div class="stat__label">Workspace crates on crates.io</div>
+            <div class="stat__label">Workspace crates (pure Rust)</div>
           </div>
           <div>
-            <div class="stat__val">0</div>
-            <div class="stat__label">C libraries or TAP drivers</div>
+            <div class="stat__val">74 + 5</div>
+            <div class="stat__label">Unit &amp; WHPX integration tests</div>
           </div>
           <div>
             <div class="stat__val">6.12</div>
-            <div class="stat__label">Linux kernel booted under WHPX</div>
+            <div class="stat__label">Linux kernel booted with ACPI/IOAPIC</div>
           </div>
         </div>
       </div>
@@ -113,7 +114,7 @@ RQEM_BOOT_OK</code></pre>
           <thead>
             <tr>
               <th>Dimension</th>
-              <th>RQEM v0.1.0</th>
+              <th>RQEM v0.12.0</th>
               <th>VirtualBox</th>
               <th>VMware Workstation</th>
               <th>QEMU (Windows)</th>
@@ -180,9 +181,10 @@ RQEM_BOOT_OK</code></pre>
             <h3>Guest targets</h3>
             <ul class="spec-list">
               <li><span>Linux direct boot</span><span class="mono">bzImage + initramfs</span></li>
-              <li><span>Verified guest</span><span>Alpine Linux 3.21 serial shell</span></li>
-              <li><span>Firmware</span><span class="mono">SeaBIOS + StdVGA</span></li>
-              <li><span>Disk formats</span><span class="mono">qcow2, raw, iso</span></li>
+              <li><span>Verified guests</span><span>Alpine 6.12 + EDK II BOOTX64.EFI</span></li>
+              <li><span>Firmware</span><span class="mono">SeaBIOS + EDK II UEFI (--uefi-vars)</span></li>
+              <li><span>Platform</span><span class="mono">ACPI 2.0+ (SPCR) + 82093AA IOAPIC</span></li>
+              <li><span>Disk formats</span><span class="mono">qcow2 (COW, backing, grow), raw, iso</span></li>
             </ul>
           </div>
         </div>
@@ -214,23 +216,23 @@ RQEM_BOOT_OK</code></pre>
             <tbody>
               <tr class="is-highlight">
                 <td class="mono">rqem-core</td>
-                <td>Machine bus and loaders</td>
-                <td>GuestMemory, PIO/MMIO dispatch, bzImage loader, IrqRouter</td>
+                <td>Machine bus, ACPI &amp; loaders</td>
+                <td>GuestMemory, PIO/MMIO, ACPI 2.0+ (RSDP..MADT/SPCR), FwCfg, IrqRouter/IOAPIC/MSI queue, bzImage</td>
               </tr>
               <tr>
                 <td class="mono">rqem-accel</td>
                 <td>Execution backends</td>
-                <td>WHPX partition runner, vCPU loop, TCG backend bridge</td>
+                <td>WHPX partition runner, direct 16 MiB VgaFbBar GPA mapping, TCG backend bridge</td>
               </tr>
               <tr>
                 <td class="mono">rqem-devices</td>
                 <td>PC and PCI hardware</td>
-                <td>VirtIO 1.0 blk/net, Bochs VGA, AC97, 16550A UART, PIC, PIT, PS/2</td>
+                <td>VirtIO 1.0 blk/net, Bochs VGA, 82093AA IOAPIC, AC97, 16550A UART, PIC, PIT, PS/2</td>
               </tr>
               <tr>
                 <td class="mono">rqem-block</td>
-                <td>Disk backends</td>
-                <td>qcow2 copy-on-write (L1/L2, refcount, OFLAG_ZERO), raw</td>
+                <td>Hardened disk backends</td>
+                <td>qcow2 v2/v3 (COW, refcount growth, reuse, backing chains, OFLAG_ZERO), raw, fuzz tests</td>
               </tr>
               <tr>
                 <td class="mono">rqem-net</td>
@@ -245,12 +247,12 @@ RQEM_BOOT_OK</code></pre>
               <tr>
                 <td class="mono">rqem-ui</td>
                 <td>Workstation GUI</td>
-                <td>eframe/egui VM launcher, hardware config, live display</td>
+                <td>eframe/egui launcher, Settings &amp; About modals, GitHub Releases updater, live display</td>
               </tr>
               <tr>
                 <td class="mono">rqem-cli</td>
                 <td>Binary entry point</td>
-                <td>Headless --nographic serial mode and GUI launcher</td>
+                <td>--uefi/--uefi-vars/--cpus/--nographic modes, GUI launcher, 5 WHPX tests</td>
               </tr>
             </tbody>
           </table>
@@ -267,14 +269,19 @@ RQEM_BOOT_OK</code></pre>
             </thead>
             <tbody>
               <tr class="is-highlight">
-                <td>VirtIO Block &amp; Net</td>
+                <td>VirtIO Block</td>
+                <td class="mono">PCI 00:05.0</td>
+                <td>VirtIO 1.0 common_cfg, Subsystem ID 0x1100, EDK II VirtioBlkDxe + fuzz tested</td>
+              </tr>
+              <tr>
+                <td>VirtIO Net</td>
                 <td class="mono">PCI 00:02.0</td>
-                <td>VirtIO 1.0 common_cfg, descriptor bounds, SLIRP packet ring</td>
+                <td>VirtIO 1.0 descriptor bounds, SLIRP packet ring</td>
               </tr>
               <tr>
                 <td>Bochs VBE VGA</td>
                 <td class="mono">PCI 00:01.0</td>
-                <td>80x25 text mode and 16/32bpp framebuffer up to 1920x1200</td>
+                <td>80x25 text mode, 16/32bpp framebuffer, direct WHPX GPA mapping</td>
               </tr>
               <tr>
                 <td>Intel AC97</td>
@@ -282,9 +289,9 @@ RQEM_BOOT_OK</code></pre>
                 <td>Bus-master PCM playback via host cpal audio sink</td>
               </tr>
               <tr>
-                <td>Legacy PC Chipset</td>
-                <td class="mono">PIO 0x20-0x3FF</td>
-                <td>16550A COM1 UART, Dual 8259A PIC, 8254 PIT, PS/2, CMOS RTC</td>
+                <td>Platform &amp; Chipset</td>
+                <td class="mono">IOAPIC + PIO 0x20-0x3FF</td>
+                <td>82093AA IOAPIC (ACPI MADT/SPCR), 16550A COM1, Dual 8259A PIC, 8254 PIT, PS/2, RTC</td>
               </tr>
             </tbody>
           </table>
@@ -297,10 +304,13 @@ RQEM_BOOT_OK</code></pre>
               <button class="key key--sm" type="button" data-copy="rqem run --nographic --accel whpx --memory-mib 512 --kernel vmlinuz-virt --initrd initramfs-virt --append &quot;console=ttyS0 rdinit=/bin/sh&quot;">Copy command</button>
             </div>
             <pre><code><span class="comment"># Boot Alpine Linux x86_64 directly to a serial shell under WHPX</span>
-<span class="token">rqem</span> run --nographic --accel whpx --memory-mib 512 `
+<span class="token">rqem</span> run --nographic --accel whpx --cpus 1 --memory-mib 512 `
   --kernel vmlinuz-virt `
   --initrd initramfs-virt `
-  --append <span class="token">"console=ttyS0 rdinit=/bin/sh"</span></code></pre>
+  --append <span class="token">"console=ttyS0 rdinit=/bin/sh"</span>
+
+<span class="comment"># Boot with EDK II UEFI firmware and optional writable NVRAM vars</span>
+<span class="token">rqem</span> run --uefi --uefi-vars vm-vars.fd --disk vm.qcow2</code></pre>
           </div>
         </div>
       </div>
@@ -322,9 +332,14 @@ RQEM_BOOT_OK</code></pre>
             <span>Integration test</span>
             <span>cargo test</span>
           </div>
-          <pre><code><span class="comment"># Verified end-to-end WHPX boot test in rqem-cli</span>
-<span class="token">cargo</span> test -p rqem-cli --test linux_boot_whpx -- --ignored --nocapture
-test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span></code></pre>
+          <pre><code><span class="comment"># 74 unit tests + 5 release WHPX integration tests</span>
+<span class="token">cargo</span> test --workspace
+<span class="token">cargo</span> test --release -p rqem-cli --test linux_boot_whpx -- --ignored --test-threads=1
+test alpine_linux_boots_to_serial_shell_whpx ... <span class="token">ok</span>
+test repeated_whpx_vm_boot_shutdown_cycles ... <span class="token">ok</span>
+test edk2_uefi_boots_to_dxe_bds_whpx ... <span class="token">ok</span>
+test edk2_uefi_executes_bootx64_from_virtio_blk_whpx ... <span class="token">ok</span>
+test alpine_linux_discovers_acpi_and_uses_ioapic_whpx ... <span class="token">ok</span></code></pre>
         </div>
       </div>
     </section>
