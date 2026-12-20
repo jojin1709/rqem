@@ -30,6 +30,9 @@ pub struct Machine {
     pub uefi_flash: Option<FlashRegion>,
     /// Optional writable UEFI NVRAM (`VARS`) mapped directly below `uefi_flash`.
     pub uefi_vars: Option<FlashRegion>,
+    /// Optional directly mapped linear framebuffer (e.g., VGA `BAR0` at `0x8000_0000`)
+    /// so guest GOP writes execute natively without per-pixel MMIO VM exits.
+    pub vga_fb: Option<FlashRegion>,
     /// Guest-physical holes carved out of RAM (e.g. legacy VGA window
     /// `0xA0000..0xC0000`): accesses route to MMIO regions instead of RAM.
     /// The WHPX backend also unmaps these pages so accesses exit.
@@ -46,6 +49,7 @@ impl Machine {
             bios_alias: None,
             uefi_flash: None,
             uefi_vars: None,
+            vga_fb: None,
             memory_holes: Vec::new(),
         }
     }
@@ -138,6 +142,18 @@ impl Machine {
         Ok(base_gpa)
     }
 
+    /// Map a page-aligned direct linear framebuffer at `base_gpa` (Read|Write in WHPX).
+    pub fn enable_vga_fb(&mut self, base_gpa: u64, size: usize) -> CoreResult<()> {
+        if size == 0 || !size.is_multiple_of(4096) || !base_gpa.is_multiple_of(4096) {
+            return Err(CoreError::FirmwareTooLarge { len: size });
+        }
+        self.vga_fb = Some(FlashRegion {
+            base_gpa,
+            data: GuestMemory::new(size),
+        });
+        Ok(())
+    }
+
     /// PIO read. Unclaimed ports read as all-ones (real bus behaviour).
     pub fn pio_read(&mut self, port: u16, size: u8) -> u64 {
         let end = port as u32 + size as u32;
@@ -194,6 +210,11 @@ impl Machine {
                 return vars.data.read_uint(gpa - vars.base_gpa, size).unwrap_or(0);
             }
         }
+        if let Some(fb) = &self.vga_fb {
+            if gpa >= fb.base_gpa && end <= fb.base_gpa + fb.data.size() {
+                return fb.data.read_uint(gpa - fb.base_gpa, size).unwrap_or(0);
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -229,6 +250,11 @@ impl Machine {
                     .is_ok();
             }
         }
+        if let Some(fb) = &mut self.vga_fb {
+            if gpa >= fb.base_gpa && end <= fb.base_gpa + fb.data.size() {
+                return fb.data.write_uint(gpa - fb.base_gpa, size, value).is_ok();
+            }
+        }
         let irq = &mut self.irq;
         let mem = &mut self.memory;
         let regions = &mut self.mmio_regions;
@@ -257,6 +283,11 @@ impl Machine {
         }
         if let Some(vars) = &self.uefi_vars {
             if gpa >= vars.base_gpa && end <= vars.base_gpa + vars.data.size() {
+                return true;
+            }
+        }
+        if let Some(fb) = &self.vga_fb {
+            if gpa >= fb.base_gpa && end <= fb.base_gpa + fb.data.size() {
                 return true;
             }
         }

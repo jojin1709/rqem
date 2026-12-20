@@ -344,6 +344,11 @@ fn build_machine(
             .add_vga(Arc::clone(&vga_state))
             .map_err(|e| format!("adding VGA: {e}"))?;
         eprintln!("[rqem] vga-pci at 00:{dev:02x}.0 FB BAR0={fb_bar:#x} REGS BAR2={reg_bar:#x}");
+        if cfg.nographic {
+            // In headless mode, map the 16 MiB VGA LFB directly into WHPX GPA space
+            // to eliminate ~2M MMIO VM exits during EDK II GOP rendering.
+            let _ = machine.enable_vga_fb(fb_bar, rqem_devices::vga::VGA_FB_SIZE);
+        }
     }
     struct SlirpCleanupGuard {
         join: Option<std::thread::JoinHandle<()>>,

@@ -495,6 +495,18 @@ impl WhpxBackend {
                 )
             })?;
         }
+        if let Some(fb) = &machine.vga_fb {
+            unsafe {
+                WHvMapGpaRange(
+                    self.partition,
+                    fb.data.as_ptr() as *const c_void,
+                    fb.base_gpa,
+                    fb.data.size(),
+                    WHV_MAP_GPA_RANGE_FLAGS(1 | 2), // Read|Write
+                )
+            }
+            .map_err(|e| format!("WHvMapGpaRange(VGA FB @ {:#x}) failed: {e:?}", fb.base_gpa))?;
+        }
         Ok(())
     }
 
@@ -750,6 +762,7 @@ impl HypervisorBackend for WhpxBackend {
             bios_alias: Option<(u64, u64)>,
             uefi_flash: Option<(u64, u64)>,
             uefi_vars: Option<(u64, u64)>,
+            vga_fb: Option<(u64, u64)>,
         }
         impl Drop for GpaMapGuard {
             fn drop(&mut self) {
@@ -761,6 +774,9 @@ impl HypervisorBackend for WhpxBackend {
                     let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
                 }
                 if let Some((gpa, len)) = self.uefi_vars {
+                    let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
+                }
+                if let Some((gpa, len)) = self.vga_fb {
                     let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
                 }
             }
@@ -785,6 +801,7 @@ impl HypervisorBackend for WhpxBackend {
                 .uefi_vars
                 .as_ref()
                 .map(|f| (f.base_gpa, f.data.size())),
+            vga_fb: machine.vga_fb.as_ref().map(|f| (f.base_gpa, f.data.size())),
         };
         match opts.entry {
             rqem_core::linux_boot::EntryPoint::BiosReset => {

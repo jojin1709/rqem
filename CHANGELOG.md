@@ -2,6 +2,11 @@
 
 All notable changes to **RQEM** will be documented in this file.
 
+## [0.10.0] - 2026-12-20
+
+### Added
+- Direct WHPX GPA mapping for the 16 MiB VGA linear framebuffer (`Machine::enable_vga_fb`) in headless mode, eliminating per-pixel MMIO VM exits during EDK II GOP rendering.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added
