@@ -19,7 +19,7 @@ const SOFMOD: u16 = 0x0C;
 const PORTSC1: u16 = 0x10;
 const PORTSC2: u16 = 0x12;
 
-const MAX_TD_STEPS: usize = 64;
+const MAX_TD_STEPS: usize = 256;
 
 /// Shared absolute pointer state updated by the GUI and consumed by the USB Tablet.
 #[derive(Debug, Clone)]
@@ -78,7 +78,7 @@ const DEVICE_DESC: [u8; 18] = [
     0,    // bDeviceClass
     0,    // bDeviceSubClass
     0,    // bDeviceProtocol
-    8,    // bMaxPacketSize0
+    64,   // bMaxPacketSize0 (Full-Speed 64B)
     0x27, 0x06, // idVendor (0x0627)
     0x01, 0x00, // idProduct (0x0001)
     0x00, 0x00, // bcdDevice
@@ -197,10 +197,13 @@ pub struct UhciPci {
     sofmod: u8,
     portsc: [u16; 2],
     dev_addr: u8,
+    pending_addr: Option<u8>,
     configured: bool,
     ctrl_reply: Vec<u8>,
     ctrl_off: usize,
     tablet: Arc<Mutex<UsbTabletState>>,
+    last_frame_at: std::time::Instant,
+    debug: bool,
 }
 
 impl UhciPci {
@@ -215,11 +218,18 @@ impl UhciPci {
             // Port 1 connected (bit 0) + Connect Status Change (bit 1) + LineStatus=1 (bit 4)
             portsc: [0x0093, 0x0080],
             dev_addr: 0,
+            pending_addr: None,
             configured: false,
             ctrl_reply: Vec::new(),
             ctrl_off: 0,
             tablet,
+            last_frame_at: std::time::Instant::now(),
+            debug: false,
         }
+    }
+
+    pub fn set_debug(&mut self, debug: bool) {
+        self.debug = debug;
     }
 
     fn update_irq(&self, ctx: &mut BusCtx<'_>) {
@@ -250,10 +260,18 @@ impl UhciPci {
             steps += 1;
             let addr = (link & !0xF) as u64;
             if (link & 2) != 0 {
-                // Queue Head (QH): follow element link first, then horizontal link.
-                let elem = ctx.mem.read_uint(addr + 4, 4).unwrap_or(1) as u32;
-                if (elem & 1) == 0 && (elem & 2) == 0 {
-                    self.process_td(elem as u64 & !0xF, ctx);
+                // Queue Head (QH): walk its element TD chain and advance QH.element.
+                let mut elem = ctx.mem.read_uint(addr + 4, 4).unwrap_or(1) as u32;
+                let mut qh_steps = 0usize;
+                while (elem & 1) == 0 && (elem & 2) == 0 && qh_steps < MAX_TD_STEPS {
+                    qh_steps += 1;
+                    let td_addr = (elem & !0xF) as u64;
+                    let next_td = ctx.mem.read_uint(td_addr, 4).unwrap_or(1) as u32;
+                    if !self.process_td(td_addr, ctx) {
+                        break;
+                    }
+                    elem = next_td;
+                    let _ = ctx.mem.write_uint(addr + 4, 4, elem as u64);
                 }
                 link = ctx.mem.read_uint(addr, 4).unwrap_or(1) as u32;
             } else {
@@ -265,10 +283,10 @@ impl UhciPci {
         }
     }
 
-    fn process_td(&mut self, td_addr: u64, ctx: &mut BusCtx<'_>) {
+    fn process_td(&mut self, td_addr: u64, ctx: &mut BusCtx<'_>) -> bool {
         let ctrl_status = ctx.mem.read_uint(td_addr + 4, 4).unwrap_or(0) as u32;
         if (ctrl_status & (1 << 23)) == 0 {
-            return; // Not Active
+            return true; // Not Active: advance past it
         }
         let token = ctx.mem.read_uint(td_addr + 8, 4).unwrap_or(0) as u32;
         let buf_addr = ctx.mem.read_uint(td_addr + 12, 4).unwrap_or(0);
@@ -285,8 +303,16 @@ impl UhciPci {
 
         // Port 1 must be enabled and address must match.
         if (self.portsc[0] & 0x04) == 0 || addr != self.dev_addr {
-            // NAK / stall timeout for non-matching address: leave inactive with CRC/Timeout
-            return;
+            // CRC/Timeout error: clear Active, set CRC/Timeout (bit 18)
+            let new_cs = (ctrl_status & !(1 << 23)) | (1 << 18);
+            let _ = ctx.mem.write_uint(td_addr + 4, 4, new_cs as u64);
+            if self.debug {
+                eprintln!(
+                    "[rqem-uhci] td={td_addr:#x} pid={pid:#04x} addr={addr} (dev={}) ep={ep} TIMEOUT portsc={:#06x}",
+                    self.dev_addr, self.portsc[0]
+                );
+            }
+            return true;
         }
 
         let mut actual_len = 0usize;
@@ -312,6 +338,12 @@ impl UhciPci {
                         );
                         self.ctrl_off += take;
                     }
+                    // Status-stage IN ZLP completes pending SET_ADDRESS.
+                    if max_len == 0 {
+                        if let Some(new_addr) = self.pending_addr.take() {
+                            self.dev_addr = new_addr;
+                        }
+                    }
                     actual_len = take;
                 } else if ep == 1 && self.configured {
                     let report = self.tablet.lock().unwrap().report();
@@ -326,7 +358,12 @@ impl UhciPci {
                 }
             }
             0xE1 => {
-                // OUT packet (status stage / ZLP)
+                // OUT packet (data or status stage ZLP)
+                if ep == 0 && max_len == 0 {
+                    if let Some(new_addr) = self.pending_addr.take() {
+                        self.dev_addr = new_addr;
+                    }
+                }
                 actual_len = max_len;
             }
             _ => {}
@@ -340,12 +377,18 @@ impl UhciPci {
             };
             let new_cs = (ctrl_status & !(1 << 23) & !0x7FF) | act_field;
             let _ = ctx.mem.write_uint(td_addr + 4, 4, new_cs as u64);
+            if self.debug {
+                eprintln!(
+                    "[rqem-uhci] td={td_addr:#x} pid={pid:#04x} addr={addr} ep={ep} maxlen={max_len} actlen={actual_len} cs={new_cs:#x}"
+                );
+            }
             if (ctrl_status & (1 << 24)) != 0 {
                 // IOC (Interrupt on Complete)
                 self.usbsts |= 0x0001;
                 self.update_irq(ctx);
             }
         }
+        completed
     }
 
     fn handle_setup(&mut self, setup: &[u8; 8]) {
@@ -357,9 +400,14 @@ impl UhciPci {
         self.ctrl_off = 0;
 
         match (req_type & 0x60, req) {
+            (0x00, 0x00) => {
+                // GET_STATUS -> 2 zero bytes
+                self.ctrl_reply = vec![0, 0];
+                self.ctrl_reply.truncate(len);
+            }
             (0x00, 0x05) => {
-                // SET_ADDRESS
-                self.dev_addr = (val & 0x7F) as u8;
+                // SET_ADDRESS: takes effect ONLY after the status stage completes!
+                self.pending_addr = Some((val & 0x7F) as u8);
             }
             (0x00, 0x09) => {
                 // SET_CONFIGURATION
@@ -379,6 +427,9 @@ impl UhciPci {
                 data.truncate(len);
                 self.ctrl_reply = data;
             }
+            (0x20, 0x0A) | (0x20, 0x0B) => {
+                // HID SET_IDLE / SET_PROTOCOL
+            }
             _ => {}
         }
     }
@@ -389,8 +440,15 @@ impl PioDevice for UhciPci {
         self.tick_schedule(ctx);
     }
 
-    fn pio_read(&mut self, port: u16, _size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
+    fn pio_read(&mut self, port: u16, _size: u8, ctx: &mut BusCtx<'_>) -> u64 {
         let off = port.saturating_sub(UHCI_IO_BAR_ADDR);
+        if off == FRNUM
+            && (self.usbcmd & 1) != 0
+            && self.last_frame_at.elapsed() >= std::time::Duration::from_millis(1)
+        {
+            self.last_frame_at = std::time::Instant::now();
+            self.tick_schedule(ctx);
+        }
         match off {
             USBCMD => self.usbcmd as u64,
             USBSTS => self.usbsts as u64,
@@ -409,12 +467,16 @@ impl PioDevice for UhciPci {
         match off {
             USBCMD => {
                 self.usbcmd = val as u16;
-                if (self.usbcmd & 0x02) != 0 {
-                    // Host Controller Reset
+                if (self.usbcmd & 0x06) != 0 {
+                    // Host Controller Reset (bit 1) or Global Reset (bit 2)
+                    if (self.usbcmd & 0x04) != 0 {
+                        self.portsc = [0x0093, 0x0080];
+                    }
                     self.usbcmd &= !0x03;
                     self.usbsts = 0x0020;
                     self.frnum = 0;
                     self.dev_addr = 0;
+                    self.pending_addr = None;
                     self.configured = false;
                 } else if (self.usbcmd & 1) != 0 {
                     self.usbsts &= !0x0020; // Running
@@ -436,14 +498,27 @@ impl PioDevice for UhciPci {
             PORTSC1 | PORTSC2 => {
                 let idx = usize::from(off == PORTSC2);
                 let w = val as u16;
+                let prev = self.portsc[idx];
                 // W1C on change bits (bit 1 = CSC, bit 3 = PEDC)
                 self.portsc[idx] &= !(w & 0x000A);
                 if (w & 0x0200) != 0 {
-                    // Port Reset: clear reset immediately and enable if connected
+                    // Hold Port Reset while guest asserts PR=1
+                    self.portsc[idx] |= 0x0200;
+                } else if (prev & 0x0200) != 0 {
+                    // PR cleared by guest: complete reset, enable connected port
                     self.portsc[idx] &= !0x0200;
                     if (self.portsc[idx] & 1) != 0 {
-                        self.portsc[idx] |= 0x0004; // Port Enabled
+                        self.portsc[idx] |= 0x0004; // PED
+                        if idx == 0 {
+                            self.dev_addr = 0;
+                            self.pending_addr = None;
+                            self.configured = false;
+                        }
                     }
+                } else if (w & 0x0004) != 0 && (self.portsc[idx] & 1) != 0 {
+                    self.portsc[idx] |= 0x0004;
+                } else if (w & 0x0004) == 0 {
+                    self.portsc[idx] &= !0x0004;
                 }
             }
             _ => {}
@@ -470,10 +545,174 @@ mod tests {
         let port1 = uhci.pio_read(UHCI_IO_BAR_ADDR + PORTSC1, 2, &mut ctx) as u16;
         assert_ne!(port1 & 1, 0, "USB tablet should be connected on port 1");
 
-        // Trigger port reset -> port becomes enabled
+        // Trigger port reset -> PR stays asserted until guest clears it -> port enables
         uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0200, &mut ctx);
+        let port1_reset = uhci.pio_read(UHCI_IO_BAR_ADDR + PORTSC1, 2, &mut ctx) as u16;
+        assert_ne!(
+            port1_reset & 0x0200,
+            0,
+            "PR should stay held while asserted"
+        );
+        uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0000, &mut ctx);
         let port1_after = uhci.pio_read(UHCI_IO_BAR_ADDR + PORTSC1, 2, &mut ctx) as u16;
         assert_ne!(port1_after & 0x04, 0, "Port 1 should enable after reset");
+    }
+
+    #[test]
+    fn uhci_linux_enumeration_sequence() {
+        let mut ram = GuestMemory::new(0x40_000);
+        let mut irq = IrqRouter::default();
+        let tablet = Arc::new(Mutex::new(UsbTabletState::default()));
+        let mut uhci = UhciPci::new(Arc::clone(&tablet));
+
+        {
+            let mut ctx = BusCtx {
+                mem: &mut ram,
+                irq: &mut irq,
+            };
+            uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0200, &mut ctx);
+            uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0000, &mut ctx);
+            uhci.pio_write(UHCI_IO_BAR_ADDR + USBINTR, 2, 0x0004, &mut ctx);
+            uhci.pio_write(UHCI_IO_BAR_ADDR + FRBASEADD, 4, 0x10_000, &mut ctx);
+            uhci.pio_write(UHCI_IO_BAR_ADDR + USBCMD, 2, 0x0001, &mut ctx);
+        }
+
+        let run_ctrl = |uhci: &mut UhciPci,
+                        ram: &mut GuestMemory,
+                        irq: &mut IrqRouter,
+                        frame: u64,
+                        addr: u64,
+                        setup: [u8; 8],
+                        in_len: usize|
+         -> Vec<u8> {
+            ram.write_uint(0x10_000 + frame * 4, 4, 0x20_000 | 2)
+                .unwrap(); // QH at 0x20_000
+            ram.write_uint(0x20_000, 4, 1).unwrap(); // QH.link = Term
+            ram.write_uint(0x20_004, 4, 0x20_100).unwrap(); // QH.element = TD0
+
+            // TD0: SETUP
+            ram.write_bytes(0x21_000, &setup).unwrap();
+            ram.write_uint(0x20_100, 4, 0x20_120).unwrap();
+            ram.write_uint(0x20_104, 4, 1 << 23).unwrap();
+            ram.write_uint(0x20_108, 4, (7 << 21) | (addr << 8) | 0x2D)
+                .unwrap();
+            ram.write_uint(0x20_10C, 4, 0x21_000).unwrap();
+
+            if in_len > 0 {
+                // TD1: IN data -> TD2: OUT status ZLP
+                ram.write_uint(0x20_120, 4, 0x20_140).unwrap();
+                ram.write_uint(0x20_124, 4, 1 << 23).unwrap();
+                ram.write_uint(
+                    0x20_128,
+                    4,
+                    (((in_len as u64) - 1) << 21) | (addr << 8) | 0x69,
+                )
+                .unwrap();
+                ram.write_uint(0x20_12C, 4, 0x22_000).unwrap();
+
+                ram.write_uint(0x20_140, 4, 1).unwrap();
+                ram.write_uint(0x20_144, 4, (1 << 23) | (1 << 24)).unwrap();
+                ram.write_uint(0x20_148, 4, (0x7FF << 21) | (addr << 8) | 0xE1)
+                    .unwrap();
+                ram.write_uint(0x20_14C, 4, 0).unwrap();
+            } else {
+                // TD1: IN status ZLP
+                ram.write_uint(0x20_120, 4, 1).unwrap();
+                ram.write_uint(0x20_124, 4, (1 << 23) | (1 << 24)).unwrap();
+                ram.write_uint(0x20_128, 4, (0x7FF << 21) | (addr << 8) | 0x69)
+                    .unwrap();
+                ram.write_uint(0x20_12C, 4, 0).unwrap();
+            }
+
+            let mut ctx = BusCtx { mem: ram, irq };
+            uhci.tick(&mut ctx);
+            let mut out = vec![0u8; in_len];
+            if in_len > 0 {
+                ram.read_bytes(0x22_000, &mut out).unwrap();
+            }
+            out
+        };
+
+        // 1. GET_DESCRIPTOR(Device, 64) at addr 0
+        let d64 = run_ctrl(
+            &mut uhci,
+            &mut ram,
+            &mut irq,
+            0,
+            0,
+            [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 64, 0],
+            64,
+        );
+        assert_eq!(&d64[..18], &DEVICE_DESC);
+
+        // 2. SET_ADDRESS 1 (status stage runs at addr 0!)
+        run_ctrl(
+            &mut uhci,
+            &mut ram,
+            &mut irq,
+            1,
+            0,
+            [0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            0,
+        );
+        assert_eq!(uhci.dev_addr, 1);
+
+        // 3. GET_DESCRIPTOR(Device, 18) at addr 1
+        let d18 = run_ctrl(
+            &mut uhci,
+            &mut ram,
+            &mut irq,
+            2,
+            1,
+            [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0],
+            18,
+        );
+        assert_eq!(d18, DEVICE_DESC);
+
+        // 4. GET_DESCRIPTOR(Config, 34) at addr 1
+        let cfg = run_ctrl(
+            &mut uhci,
+            &mut ram,
+            &mut irq,
+            3,
+            1,
+            [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 34, 0],
+            34,
+        );
+        assert_eq!(cfg, config_descriptor());
+
+        // 5. SET_CONFIGURATION 1 at addr 1
+        run_ctrl(
+            &mut uhci,
+            &mut ram,
+            &mut irq,
+            4,
+            1,
+            [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            0,
+        );
+        assert!(uhci.configured);
+
+        // 6. Interrupt IN at addr 1 ep 1
+        tablet.lock().unwrap().set_abs(20000, 10000, 0x02);
+        ram.write_uint(0x10_000 + 5 * 4, 4, 0x20_200).unwrap();
+        ram.write_uint(0x20_200, 4, 1).unwrap();
+        ram.write_uint(0x20_204, 4, (1 << 23) | (1 << 24)).unwrap();
+        ram.write_uint(0x20_208, 4, (5 << 21) | (1 << 15) | (1 << 8) | 0x69)
+            .unwrap();
+        ram.write_uint(0x20_20C, 4, 0x23_000).unwrap();
+        {
+            let mut ctx = BusCtx {
+                mem: &mut ram,
+                irq: &mut irq,
+            };
+            uhci.tick(&mut ctx);
+        }
+        let mut rep = [0u8; 6];
+        ram.read_bytes(0x23_000, &mut rep).unwrap();
+        assert_eq!(rep[0], 0x02);
+        assert_eq!(u16::from_le_bytes([rep[1], rep[2]]), 20000);
+        assert_eq!(u16::from_le_bytes([rep[3], rep[4]]), 10000);
     }
 
     #[test]
@@ -490,6 +729,7 @@ mod tests {
                 irq: &mut irq,
             };
             uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0200, &mut ctx);
+            uhci.pio_write(UHCI_IO_BAR_ADDR + PORTSC1, 2, 0x0000, &mut ctx);
             uhci.pio_write(UHCI_IO_BAR_ADDR + USBINTR, 2, 0x0004, &mut ctx);
             uhci.pio_write(UHCI_IO_BAR_ADDR + FRBASEADD, 4, 0x10_000, &mut ctx);
             uhci.pio_write(UHCI_IO_BAR_ADDR + USBCMD, 2, 0x0001, &mut ctx);

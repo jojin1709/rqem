@@ -57,6 +57,7 @@ OPTIONS:
                          none: no network device.
     --audio <mode>       on (default): AC97 + host output via cpal, null-sink
                          fallback. none: no audio device.
+    --usb <mode>         on (default): UHCI controller + USB Tablet. none: disabled.
     --version            Print version and exit.
     --memory-mib <n>     Guest RAM in MiB (default: 128).
     --cpus <n>           Virtual CPU count (1..=16, default: 1).
@@ -65,6 +66,7 @@ OPTIONS:
     --accel <name>       auto (default) | whpx | tcg
     --max-exits <n>      Stop after n exits (whpx) / instructions (tcg). For smoke tests.
     -v, --verbose        Log early VM exits and device traffic.
+    --log-level <lvl>    Set log verbosity (info | debug).
     -h, --help           This text.
 ";
 
@@ -88,10 +90,12 @@ pub struct RunConfig {
     pub accel: String,
     pub max_exits: Option<u64>,
     pub verbose: bool,
+    pub debug_ahci: bool,
     pub nographic: bool,
     pub net: String,
     pub port_forwards: Vec<rqem_net::PortForwardRule>,
     pub audio: bool,
+    pub usb: bool,
 }
 
 pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlyprintk=serial,ttyS0,115200";
@@ -125,10 +129,12 @@ impl Default for RunConfig {
             accel: "auto".to_string(),
             max_exits: None,
             verbose: false,
+            debug_ahci: false,
             nographic: false,
             net: "user".to_string(),
             port_forwards: Vec::new(),
             audio: true,
+            usb: true,
         }
     }
 }
@@ -197,6 +203,12 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
                 cfg.port_forwards.push(rule);
             }
             "-v" | "--verbose" => cfg.verbose = true,
+            "--log-level" => {
+                let lvl = take_value(&mut i, "--log-level")?;
+                if lvl.eq_ignore_ascii_case("debug") {
+                    cfg.debug_ahci = true;
+                }
+            }
             "--nographic" => cfg.nographic = true,
             "--net" => {
                 let v = take_value(&mut i, "--net")?;
@@ -211,6 +223,14 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
                     "on" => true,
                     "none" | "off" => false,
                     _ => return Err(format!("bad --audio '{v}' (expected on or none)")),
+                };
+            }
+            "--usb" => {
+                let v = take_value(&mut i, "--usb")?;
+                cfg.usb = match v.as_str() {
+                    "on" => true,
+                    "none" | "off" => false,
+                    _ => return Err(format!("bad --usb '{v}' (expected on or none)")),
                 };
             }
             "-h" | "--help" => return Err("help".to_string()),
@@ -494,7 +514,8 @@ fn build_machine(
         Box::new(rqem_devices::DebugCon::new(Box::new(io::stdout()))),
     );
 
-    let pit = rqem_devices::Pit8253::new();
+    let mut pit = rqem_devices::Pit8253::new();
+    pit.set_debug(cfg.debug_ahci);
     machine.register_pio(0x61, 1, Box::new(pit.speaker_port()));
     machine.register_pio(0x40, 4, Box::new(pit));
     let pic = Arc::new(Mutex::new(rqem_devices::Pic8259Pair::default()));
@@ -532,12 +553,56 @@ fn build_machine(
     // PIIX4 PM (00:01.3), ACPI PM timer (0x600..0x640), and QEMU fw_cfg
     // (with e820 + ACPI table-loader) are exposed for both SeaBIOS and UEFI.
     pci_bus.lock().unwrap().add_piix4_pm();
-    let _ = pci_bus.lock().unwrap().add_uhci();
-    machine.register_pio(
-        rqem_devices::usb::UHCI_IO_BAR_ADDR,
-        0x20,
-        Box::new(rqem_devices::UhciPci::new(Arc::clone(&gui.usb_tablet))),
-    );
+    if cfg.usb {
+        let _ = pci_bus.lock().unwrap().add_uhci();
+        let mut uhci_inner = rqem_devices::UhciPci::new(Arc::clone(&gui.usb_tablet));
+        uhci_inner.set_debug(cfg.debug_ahci);
+        let uhci = Arc::new(Mutex::new(uhci_inner));
+        struct UhciPortAlias {
+            inner: Arc<Mutex<rqem_devices::UhciPci>>,
+            base: u16,
+            do_tick: bool,
+        }
+        impl rqem_core::PioDevice for UhciPortAlias {
+            fn tick(&mut self, ctx: &mut rqem_core::BusCtx<'_>) {
+                if self.do_tick {
+                    self.inner.lock().unwrap().tick(ctx);
+                }
+            }
+            fn pio_read(&mut self, port: u16, size: u8, ctx: &mut rqem_core::BusCtx<'_>) -> u64 {
+                let mapped = rqem_devices::usb::UHCI_IO_BAR_ADDR + port.saturating_sub(self.base);
+                self.inner.lock().unwrap().pio_read(mapped, size, ctx)
+            }
+            fn pio_write(
+                &mut self,
+                port: u16,
+                size: u8,
+                val: u64,
+                ctx: &mut rqem_core::BusCtx<'_>,
+            ) {
+                let mapped = rqem_devices::usb::UHCI_IO_BAR_ADDR + port.saturating_sub(self.base);
+                self.inner.lock().unwrap().pio_write(mapped, size, val, ctx);
+            }
+        }
+        machine.register_pio(
+            rqem_devices::usb::UHCI_IO_BAR_ADDR,
+            0x20,
+            Box::new(UhciPortAlias {
+                inner: Arc::clone(&uhci),
+                base: rqem_devices::usb::UHCI_IO_BAR_ADDR,
+                do_tick: true,
+            }),
+        );
+        machine.register_pio(
+            0xC100,
+            0x20,
+            Box::new(UhciPortAlias {
+                inner: uhci,
+                base: 0xC100,
+                do_tick: false,
+            }),
+        );
+    }
     if cfg.tpm {
         machine.register_mmio(
             rqem_devices::tpm::TPM_CRB_BASE,
@@ -666,11 +731,9 @@ fn build_machine(
             Arc::clone(&pci_bus),
         )),
     );
-    machine.register_mmio(
-        rqem_devices::ioapic::IOAPIC_BASE,
-        0x1000,
-        Box::new(rqem_devices::IoApic::new()),
-    );
+    let mut ioapic = rqem_devices::IoApic::new();
+    ioapic.set_debug(cfg.debug_ahci);
+    machine.register_mmio(rqem_devices::ioapic::IOAPIC_BASE, 0x1000, Box::new(ioapic));
     {
         let (dev, fb_bar, reg_bar) = pci_bus
             .lock()
@@ -862,6 +925,7 @@ fn build_machine(
 
     // Attach virtio-blk PCI devices (BARs pre-assigned in the aperture;
     // guests may reprogram them via config space).
+    let mut ahci_ports: Vec<rqem_devices::AhciPortConfig> = Vec::new();
     if let Some(disk_path) = &cfg.disk {
         let backend = rqem_block::open_image(disk_path)
             .map_err(|e| format!("opening disk {}: {e}", disk_path.display()))?;
@@ -871,12 +935,11 @@ fn build_machine(
             backend.size_bytes()
         );
         if cfg.ahci {
-            let (dev, abar) = pci_bus
-                .lock()
-                .unwrap()
-                .add_ahci(backend, false, "RQEM-SATA-0001")
-                .map_err(|e| format!("adding ahci for {}: {e}", disk_path.display()))?;
-            eprintln!("[rqem] ahci-pci at 00:{dev:02x}.0 ABAR={abar:#x}");
+            ahci_ports.push(rqem_devices::AhciPortConfig {
+                backend,
+                is_cdrom: false,
+                serial: "RQEM-SATA-0001".to_string(),
+            });
         } else {
             let (dev, bar) = pci_bus
                 .lock()
@@ -894,12 +957,29 @@ fn build_machine(
             cdrom_path.display(),
             backend.size_bytes()
         );
-        let (dev, bar) = pci_bus
+        if cfg.ahci {
+            ahci_ports.push(rqem_devices::AhciPortConfig {
+                backend,
+                is_cdrom: true,
+                serial: "RQEM-CDROM-0001".to_string(),
+            });
+        } else {
+            let (dev, bar) = pci_bus
+                .lock()
+                .unwrap()
+                .add_virtio_blk(backend, true, "RQEM-CDROM-0001")
+                .map_err(|e| format!("adding virtio-blk cdrom {}: {e}", cdrom_path.display()))?;
+            eprintln!("[rqem] virtio-blk-pci (cdrom) at 00:{dev:02x}.0 BAR0={bar:#x}");
+        }
+    }
+    if !ahci_ports.is_empty() {
+        let n_ports = ahci_ports.len();
+        let (dev, abar) = pci_bus
             .lock()
             .unwrap()
-            .add_virtio_blk(backend, true, "RQEM-CDROM-0001")
-            .map_err(|e| format!("adding virtio-blk cdrom {}: {e}", cdrom_path.display()))?;
-        eprintln!("[rqem] virtio-blk-pci (cdrom) at 00:{dev:02x}.0 BAR0={bar:#x}");
+            .add_ahci_ports(ahci_ports, cfg.debug_ahci)
+            .map_err(|e| format!("adding ahci controller: {e}"))?;
+        eprintln!("[rqem] ahci-pci at 00:{dev:02x}.0 ABAR={abar:#x} ({n_ports} port(s))");
     }
 
     Ok(BuiltMachine {

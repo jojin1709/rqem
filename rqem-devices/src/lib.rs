@@ -31,7 +31,7 @@ pub mod virtio;
 pub mod virtio_ext;
 
 pub use ac97::{Ac97BmBar, Ac97MixerPort, Ac97State, AudioSink, CpalSink, NullSink, SharedSink};
-pub use ahci::AhciPci;
+pub use ahci::{AhciPci, AhciPortConfig};
 pub use cmos::CmosRtc;
 pub use debugcon::DebugCon;
 pub use fw_cfg::FwCfg;

@@ -287,6 +287,21 @@ impl PciBus {
         is_cdrom: bool,
         serial: &str,
     ) -> Result<(u8, u64), String> {
+        self.add_ahci_ports(
+            vec![crate::ahci::AhciPortConfig {
+                backend,
+                is_cdrom,
+                serial: serial.to_string(),
+            }],
+            false,
+        )
+    }
+
+    pub fn add_ahci_ports(
+        &mut self,
+        ports: Vec<crate::ahci::AhciPortConfig>,
+        debug: bool,
+    ) -> Result<(u8, u64), String> {
         let dev = self.free_slot().ok_or("no free PCI device slot")?;
         let abar = self.alloc_aperture(0x1000, 0x1000);
         // Class 01h (Mass Storage), Subclass 06h (SATA), ProgIF 01h (AHCI 1.0)
@@ -296,8 +311,8 @@ impl PciBus {
         func.bars[5] = Some(PciBar::mem32(0x1000, abar));
         func.sync_bar_space();
         let mut entry = PciEntry::new(func);
-        entry.handlers[5] = Some(Arc::new(Mutex::new(crate::ahci::AhciPci::new(
-            backend, is_cdrom, serial,
+        entry.handlers[5] = Some(Arc::new(Mutex::new(crate::ahci::AhciPci::new_ports(
+            ports, debug,
         ))));
         self.entries.push(entry);
         Ok((dev, abar))
@@ -632,19 +647,34 @@ fn write_virtio_caps_at(space: &mut [u8; 256], isr_off: u32, dev_off: u32) {
 /// exposes the 24-bit 3.579545 MHz PM timer at `0x608` (`PM1a_TMR`).
 pub struct AcpiPmIo {
     epoch: std::time::Instant,
+    pm1_sts: u16,
+    pm1_en: u16,
+    pm1_cnt: u16,
 }
 
 impl Default for AcpiPmIo {
     fn default() -> Self {
         Self {
             epoch: std::time::Instant::now(),
+            pm1_sts: 0,
+            pm1_en: 0,
+            pm1_cnt: 0x0001, // SCI_EN = 1 (ACPI mode enabled)
         }
     }
 }
 
 impl PioDevice for AcpiPmIo {
-    fn pio_read(&mut self, port: u16, _size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
+    fn pio_read(&mut self, port: u16, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
         match port {
+            0x600 => {
+                if size == 4 {
+                    (self.pm1_sts as u64) | ((self.pm1_en as u64) << 16)
+                } else {
+                    self.pm1_sts as u64
+                }
+            }
+            0x602 => self.pm1_en as u64,
+            0x604 => self.pm1_cnt as u64,
             0x608 => {
                 // 3.579545 MHz 24-bit ACPI PM timer
                 let ticks = (self.epoch.elapsed().as_secs_f64() * 3_579_545.0) as u64;
@@ -654,7 +684,19 @@ impl PioDevice for AcpiPmIo {
         }
     }
 
-    fn pio_write(&mut self, _port: u16, _size: u8, _value: u64, _ctx: &mut BusCtx<'_>) {}
+    fn pio_write(&mut self, port: u16, size: u8, value: u64, _ctx: &mut BusCtx<'_>) {
+        match port {
+            0x600 => {
+                self.pm1_sts &= !(value as u16); // W1C
+                if size == 4 {
+                    self.pm1_en = (value >> 16) as u16;
+                }
+            }
+            0x602 => self.pm1_en = value as u16,
+            0x604 => self.pm1_cnt = value as u16,
+            _ => {}
+        }
+    }
 }
 
 /// MMIO aperture router: one Machine region covering the whole PCI MMIO

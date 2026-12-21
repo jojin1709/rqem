@@ -23,6 +23,8 @@ pub struct IoApicState {
     pin_high: u32,
     /// Edge-triggered pending latch (or level-triggered active request).
     irr: u32,
+    /// Edge-triggered transitions observed while masked; replayed on unmask.
+    missed_edge: u32,
 }
 
 impl Default for IoApicState {
@@ -40,6 +42,7 @@ impl IoApicState {
             rte_hi: [0; IOAPIC_NUM_PINS],
             pin_high: 0,
             irr: 0,
+            missed_edge: 0,
         }
     }
 
@@ -83,9 +86,13 @@ impl IoApicState {
                     }
                     self.rte_lo[i] = new_lo;
                     // If unmasked and level-triggered and pin is currently active, latch IRR.
+                    // If unmasked and edge-triggered with a missed edge while masked, replay IRR.
                     let masked = new_lo & (1 << 16) != 0;
                     let level_trig = new_lo & (1 << 15) != 0;
                     if !masked && level_trig && self.is_pin_active(i) {
+                        self.irr |= 1u32 << i;
+                    } else if !masked && !level_trig && (self.missed_edge & (1u32 << i)) != 0 {
+                        self.missed_edge &= !(1u32 << i);
                         self.irr |= 1u32 << i;
                     }
                 } else {
@@ -130,8 +137,12 @@ impl IoApicState {
                 self.irr &= !(1u32 << i);
             }
         } else if !prev_active && now_active {
-            // Rising/active edge latches IRR.
-            self.irr |= 1u32 << i;
+            // Rising/active edge latches IRR (or records missed_edge if masked).
+            if self.is_masked(i) {
+                self.missed_edge |= 1u32 << i;
+            } else {
+                self.irr |= 1u32 << i;
+            }
         }
     }
 

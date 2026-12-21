@@ -132,9 +132,9 @@ fn build_dsdt() -> Vec<u8> {
     aml.extend_from_slice(b"\x08_S5_");
     aml.extend_from_slice(&s5_pkg);
 
-    // 2. Scope(\_SB_) { Device(PCI0) { _HID=PNP0A03, _UID=0, _PRT={ slots 1..=6 -> GSI 10/11 } } }
-    let mut prt_body = vec![6u8]; // 6 entries (PCI devs 1..=6)
-    for dev in 1u32..=6 {
+    // 2. Scope(\_SB_) { Device(PCI0) { _HID=PNP0A03, _UID=0, _PRT={ slots 1..=10 }, Device(LPCB) { KBD, MOU, RTC, COM1 } } }
+    let mut prt_body = vec![10u8]; // 10 entries (PCI devs 1..=10)
+    for dev in 1u32..=10 {
         let gsi = if dev % 2 == 0 { 10u8 } else { 11u8 };
         let mut ent = vec![4u8]; // Package(4): { Addr, Pin, Source=0, SourceIndex=GSI }
         ent.extend_from_slice(&aml_dword((dev << 16) | 0xFFFF));
@@ -145,6 +145,70 @@ fn build_dsdt() -> Vec<u8> {
     }
     let prt_pkg = aml_wrap(&[0x12], &prt_body);
 
+    // Helper for simple ISA device: Device(NAME) { Name(_HID, EISAID(id)) [Name(_UID, uid)] Name(_CRS, Buffer(...)) }
+    let build_isa_dev = |name: &[u8; 4], eisa_id: u32, uid: Option<u8>, crs: &[u8]| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(name);
+        body.extend_from_slice(b"\x08_HID");
+        body.extend_from_slice(&aml_dword(eisa_id));
+        if let Some(u) = uid {
+            body.extend_from_slice(b"\x08_UID");
+            body.extend_from_slice(&aml_byte(u));
+        }
+        body.extend_from_slice(b"\x08_CRS");
+        // BufferOp (0x11): PkgLen + ByteList(len) + bytes + EndTag(0x79, 0x00)
+        let mut crs_full = crs.to_vec();
+        crs_full.extend_from_slice(&[0x79, 0x00]); // EndTag
+        let mut buf_inner = aml_byte(crs_full.len() as u8);
+        buf_inner.extend_from_slice(&crs_full);
+        body.extend_from_slice(&aml_wrap(&[0x11], &buf_inner));
+        aml_wrap(&[0x5B, 0x82], &body)
+    };
+
+    // PNP0303 (PS/2 Keyboard): IO 0x60, IO 0x64, IRQ 1
+    let kbd_dev = build_isa_dev(
+        b"KBD_",
+        0x0303_D041,
+        None,
+        &[
+            0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01, // IO 0x60, len 1
+            0x47, 0x01, 0x64, 0x00, 0x64, 0x00, 0x01, 0x01, // IO 0x64, len 1
+            0x22, 0x02, 0x00, // IRQNoFlags { 1 }
+        ],
+    );
+    // PNP0F13 (PS/2 Mouse): IRQ 12
+    let mou_dev = build_isa_dev(b"MOU_", 0x130F_D041, None, &[0x22, 0x00, 0x10]);
+    // PNP0B00 (CMOS RTC): IO 0x70..0x71, IRQ 8
+    let rtc_dev = build_isa_dev(
+        b"RTC_",
+        0x000B_D041,
+        None,
+        &[
+            0x47, 0x01, 0x70, 0x00, 0x70, 0x00, 0x01, 0x02, // IO 0x70, len 2
+            0x22, 0x00, 0x01, // IRQNoFlags { 8 }
+        ],
+    );
+    // PNP0501 (COM1 16550 UART): IO 0x3F8..0x3FF, IRQ 4
+    let com1_dev = build_isa_dev(
+        b"COM1",
+        0x0105_D041,
+        Some(1),
+        &[
+            0x47, 0x01, 0xF8, 0x03, 0xF8, 0x03, 0x01, 0x08, // IO 0x3F8, len 8
+            0x22, 0x10, 0x00, // IRQNoFlags { 4 }
+        ],
+    );
+
+    let mut lpcb_body = Vec::new();
+    lpcb_body.extend_from_slice(b"LPCB");
+    lpcb_body.extend_from_slice(b"\x08_ADR");
+    lpcb_body.extend_from_slice(&aml_dword(0x0001_0000)); // PIIX4 ISA bridge 00:01.0
+    lpcb_body.extend_from_slice(&kbd_dev);
+    lpcb_body.extend_from_slice(&mou_dev);
+    lpcb_body.extend_from_slice(&rtc_dev);
+    lpcb_body.extend_from_slice(&com1_dev);
+    let lpcb_dev = aml_wrap(&[0x5B, 0x82], &lpcb_body);
+
     let mut pci_body = Vec::new();
     pci_body.extend_from_slice(b"PCI0");
     pci_body.extend_from_slice(b"\x08_HID");
@@ -152,6 +216,7 @@ fn build_dsdt() -> Vec<u8> {
     pci_body.extend_from_slice(b"\x08_UID\x00");
     pci_body.extend_from_slice(b"\x08_PRT");
     pci_body.extend_from_slice(&prt_pkg);
+    pci_body.extend_from_slice(&lpcb_dev);
 
     let pci_dev = aml_wrap(&[0x5B, 0x82], &pci_body); // DeviceOp
     let mut sb_body = Vec::new();

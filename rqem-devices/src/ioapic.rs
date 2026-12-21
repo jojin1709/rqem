@@ -8,7 +8,9 @@ use rqem_core::{BusCtx, MmioDevice};
 
 pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
 
-pub struct IoApic;
+pub struct IoApic {
+    debug: bool,
+}
 
 impl Default for IoApic {
     fn default() -> Self {
@@ -18,7 +20,11 @@ impl Default for IoApic {
 
 impl IoApic {
     pub fn new() -> Self {
-        Self
+        Self { debug: false }
+    }
+
+    pub fn set_debug(&mut self, debug: bool) {
+        self.debug = debug;
     }
 }
 
@@ -49,6 +55,12 @@ impl MmioDevice for IoApic {
             0x00 => ctx.irq.ioapic.index = value as u8,
             0x10 if size == 4 => {
                 let reg = ctx.irq.ioapic.index;
+                if self.debug {
+                    eprintln!(
+                        "[rqem-ioapic] write reg={reg:#04x} val={:#010x}",
+                        value as u32
+                    );
+                }
                 ctx.irq.ioapic.write_reg(reg, value as u32);
             }
             _ => {}

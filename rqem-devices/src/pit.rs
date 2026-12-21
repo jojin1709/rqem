@@ -154,6 +154,7 @@ fn chan_index(port: u16) -> Option<usize> {
 /// PIT proper: register at `0x40..0x43` (channels 0/2 data, control).
 pub struct Pit8253 {
     state: Arc<Mutex<PitState>>,
+    debug: bool,
 }
 
 impl Default for Pit8253 {
@@ -171,7 +172,12 @@ impl Pit8253 {
                 gate2: false,
                 data2: false,
             })),
+            debug: false,
         }
+    }
+
+    pub fn set_debug(&mut self, debug: bool) {
+        self.debug = debug;
     }
 
     /// Handle for the port-`0x61` speaker/gate device sharing this PIT.
@@ -258,6 +264,9 @@ impl PioDevice for Pit8253 {
             if now >= deadline {
                 // Pulse IRQ0 (low -> high) so edge-triggered IOAPIC (GSI 2) sees
                 // a fresh rising edge on every PIT tick.
+                if self.debug {
+                    eprintln!("[rqem-pit] IRQ0 tick (count={})", st.ch0.count);
+                }
                 ctx.irq.lower(0);
                 ctx.irq.raise(0);
                 let n = if st.ch0.count == 0 {
@@ -354,5 +363,44 @@ mod tests {
         gate.pio_write(0x61, 1, 0x01, &mut ctx);
         std::thread::sleep(Duration::from_millis(3));
         assert_eq!(gate.pio_read(0x61, 1, &mut ctx) & 0x20, 0x20);
+    }
+
+    #[test]
+    fn pit_irq0_delivers_through_ioapic_pin2_and_replays_on_unmask() {
+        let mut pit = Pit8253::new();
+        let mut ram = rqem_core::GuestMemory::new(4096);
+        let mut irq = IrqRouter::default();
+
+        {
+            let mut ctx = BusCtx {
+                mem: &mut ram,
+                irq: &mut irq,
+            };
+            // Program PIT ch0 mode 2 (rate generator), small count = 1193 (~1 ms)
+            pit.pio_write(0x43, 1, 0x34, &mut ctx);
+            pit.pio_write(0x40, 1, 1193 & 0xFF, &mut ctx);
+            pit.pio_write(0x40, 1, 1193 >> 8, &mut ctx);
+        }
+
+        // Wait for at least one PIT deadline to fire while IOAPIC pin 2 is STILL masked
+        std::thread::sleep(Duration::from_millis(5));
+        {
+            let mut ctx = BusCtx {
+                mem: &mut ram,
+                irq: &mut irq,
+            };
+            pit.tick(&mut ctx);
+        }
+        assert_eq!(
+            irq.acknowledge(),
+            None,
+            "masked pin 2 must not deliver before unmask"
+        );
+
+        // Unmask IOAPIC pin 2 (GSI 2) with vector 0x30, edge-triggered:
+        // missed edge while masked must replay immediately!
+        irq.ioapic.write_reg(0x14 + 1, 0x0000_0000);
+        irq.ioapic.write_reg(0x14, 0x0000_0030);
+        assert_eq!(irq.acknowledge(), Some((2, 0x30)));
     }
 }

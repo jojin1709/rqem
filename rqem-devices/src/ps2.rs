@@ -545,7 +545,7 @@ impl PioDevice for Ps2Controller {
                         s |= 0x20;
                     }
                 }
-                (s | 0x02) as u64
+                s as u64
             }
             0x60 => st.output.pop_front().map(|b| b.byte as u64).unwrap_or(0),
             0x61 => 0x00, // speaker port is owned by SpeakerGate (first-match)

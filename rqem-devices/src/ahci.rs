@@ -1,9 +1,9 @@
 //! Intel ICH9 AHCI (SATA 1.3.1) controller (`8086:2922`).
 //!
-//! Exposes a single-port AHCI ABAR (BAR5) supporting ATA/LBA48 disks and
-//! ATAPI CD-ROMs (`IDENTIFY`, `READ/WRITE DMA`, `FLUSH`, `PACKET`), allowing
-//! stock Linux/Windows installers and VirtualBox/VMware disks to see `/dev/sda`
-//! without VirtIO drivers.
+//! Exposes an AHCI ABAR (BAR5) with Port 0 = ATA hard disk and optional
+//! Port 1 = ATAPI CD-ROM (`IDENTIFY`, `READ/WRITE DMA`, `FLUSH`, `PACKET`),
+//! allowing stock Linux/Windows installers and VirtualBox/VMware disks to
+//! boot without VirtIO drivers.
 //!
 //! Copyright (C) 2026 Jojin John — Licensed under GPL-2.0-or-later (see LICENSE).
 
@@ -26,42 +26,62 @@ const GHC_AE: u32 = 1 << 31;
 const PORT_IS_DHRS: u32 = 1 << 0;
 const PORT_IS_PSS: u32 = 1 << 1;
 
-pub struct AhciPci {
+pub struct AhciPortConfig {
+    pub backend: Box<dyn BlockDevice>,
+    pub is_cdrom: bool,
+    pub serial: String,
+}
+
+struct AhciPort {
+    index: usize,
     backend: Box<dyn BlockDevice>,
     is_cdrom: bool,
     serial: String,
-    irq_line: u8,
-    // Generic Host Control
-    ghc: u32,
-    is_global: u32,
-    // Port 0 registers
     clb: u64,
     fb: u64,
     px_is: u32,
     px_ie: u32,
     px_cmd: u32,
     px_tfd: u32,
+    px_sctl: u32,
     px_ci: u32,
     px_serr: u32,
 }
 
-impl AhciPci {
-    pub fn new(backend: Box<dyn BlockDevice>, is_cdrom: bool, serial: &str) -> Self {
+impl AhciPort {
+    fn new(index: usize, cfg: AhciPortConfig) -> Self {
         Self {
-            backend,
-            is_cdrom,
-            serial: serial.to_string(),
-            irq_line: AHCI_IRQ,
-            ghc: GHC_AE,
-            is_global: 0,
+            index,
+            backend: cfg.backend,
+            is_cdrom: cfg.is_cdrom,
+            serial: cfg.serial,
             clb: 0,
             fb: 0,
             px_is: 0,
             px_ie: 0,
             px_cmd: 0,
-            px_tfd: 0x0000_0050, // DRDY | DSC
+            px_tfd: 0x0000_0050, // BSY=0, DRQ=0, DRDY=1, DSC=1
+            px_sctl: 0x0000_0300,
             px_ci: 0,
             px_serr: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.px_is = 0;
+        self.px_ie = 0;
+        self.px_cmd = 0;
+        self.px_ci = 0;
+        self.px_serr = 0;
+        self.px_sctl = 0x0000_0300;
+        self.px_tfd = 0x0000_0050;
+    }
+
+    fn ssts(&self) -> u32 {
+        if (self.px_sctl & 0x0F) == 1 {
+            0x0000_0000 // COMRESET asserted
+        } else {
+            0x0000_0133 // DET=3, SPD=3, IPM=1
         }
     }
 
@@ -70,14 +90,6 @@ impl AhciPci {
             0xEB14_0101 // SATAPI
         } else {
             0x0000_0101 // SATA disk
-        }
-    }
-
-    fn update_irq(&self, ctx: &mut BusCtx<'_>) {
-        if (self.ghc & GHC_IE) != 0 && (self.px_is & self.px_ie) != 0 {
-            ctx.irq.raise(self.irq_line);
-        } else {
-            ctx.irq.lower(self.irq_line);
         }
     }
 
@@ -128,7 +140,16 @@ impl AhciPci {
         }
         put_str(&mut id, 10, 10, &self.serial);
         put_str(&mut id, 23, 4, "0.14");
-        put_str(&mut id, 27, 20, "RQEM AHCI SATA");
+        put_str(
+            &mut id,
+            27,
+            20,
+            if packet {
+                "RQEM AHCI CDROM"
+            } else {
+                "RQEM AHCI HARDDISK"
+            },
+        );
         put_u16(&mut id, 47, 0x8001);
         put_u16(&mut id, 49, 0x0300); // LBA + DMA supported
         put_u16(&mut id, 53, 0x0007);
@@ -136,15 +157,20 @@ impl AhciPci {
         let lba28 = sectors.min(0x0FFF_FFFF) as u32;
         put_u16(&mut id, 60, (lba28 & 0xFFFF) as u16);
         put_u16(&mut id, 61, (lba28 >> 16) as u16);
+        put_u16(&mut id, 76, 0x000E); // SATA Gen1/Gen2/Gen3
         put_u16(&mut id, 80, 0x01F0); // ATA8-ACS
         put_u16(&mut id, 82, 0x4200);
         put_u16(&mut id, 83, 0x7400); // LBA48 supported (bit 10)
+        put_u16(&mut id, 84, 0x4000);
         put_u16(&mut id, 86, 0x3400); // LBA48 enabled
+        put_u16(&mut id, 87, 0x4000);
         put_u16(&mut id, 100, (sectors & 0xFFFF) as u16);
         put_u16(&mut id, 101, ((sectors >> 16) & 0xFFFF) as u16);
         put_u16(&mut id, 102, ((sectors >> 32) & 0xFFFF) as u16);
         put_u16(&mut id, 103, ((sectors >> 48) & 0xFFFF) as u16);
         put_u16(&mut id, 106, 0x4000); // 512-byte logical/physical
+        put_u16(&mut id, 117, 256); // words per logical sector (256 * 2 = 512)
+        put_u16(&mut id, 118, 0);
         id
     }
 
@@ -158,73 +184,80 @@ impl AhciPci {
         out_buf: &mut Vec<u8>,
     ) -> u32 {
         let mut cursor = 0usize;
-        let cap = (prdtl as usize).min(128);
-        for idx in 0..cap {
-            let entry_gpa = ctba + 0x80 + (idx as u64) * 16;
-            let mut raw = [0u8; 16];
-            if mem.read_bytes(entry_gpa, &mut raw).is_err() {
+        for idx in 0..prdtl.min(1024) as u64 {
+            let entry_gpa = ctba + 0x80 + idx * 16;
+            let mut ent = [0u8; 16];
+            if mem.read_bytes(entry_gpa, &mut ent).is_err() {
                 break;
             }
-            let dba = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-            let dbc = (u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) & 0x003F_FFFF)
-                .saturating_add(1) as usize;
+            let dba = u64::from_le_bytes(ent[0..8].try_into().unwrap());
+            let dbc = (u32::from_le_bytes(ent[12..16].try_into().unwrap()) & 0x003F_FFFF) + 1;
+            let len = dbc as usize;
             if write_to_guest {
                 if cursor >= data.len() {
                     break;
                 }
-                let take = dbc.min(data.len() - cursor);
+                let take = len.min(data.len() - cursor);
                 if mem.write_bytes(dba, &data[cursor..cursor + take]).is_err() {
                     break;
                 }
                 cursor += take;
             } else {
-                let mut tmp = vec![0u8; dbc];
+                let mut tmp = vec![0u8; len.min(1024 * 1024)];
                 if mem.read_bytes(dba, &mut tmp).is_err() {
                     break;
                 }
                 out_buf.extend_from_slice(&tmp);
-                cursor += dbc;
+                cursor += tmp.len();
             }
         }
         cursor as u32
     }
 
-    fn execute_slot(&mut self, slot: u32, mem: &mut GuestMemory) {
+    fn execute_slot(&mut self, slot: u32, mem: &mut GuestMemory, debug: bool) -> bool {
         if self.clb == 0 {
-            return;
+            return false;
         }
         let hdr_gpa = self.clb + (slot as u64) * 32;
         let mut hdr = [0u8; 32];
         if mem.read_bytes(hdr_gpa, &mut hdr).is_err() {
-            return;
+            return false;
         }
-        let flags = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let opts = u16::from_le_bytes([hdr[0], hdr[1]]);
         let prdtl = u16::from_le_bytes([hdr[2], hdr[3]]);
         let ctba = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
 
         let mut cfis = [0u8; 64];
         if mem.read_bytes(ctba, &mut cfis).is_err() {
-            return;
+            return false;
         }
         if cfis[0] != 0x27 {
-            // Only Register H2D FIS carries ATA commands.
-            self.write_d2h_fis(mem, 0x50, 0);
-            return;
+            return false;
         }
         let cmd = cfis[2];
-        let is_atapi = (flags & (1 << 5)) != 0;
+        let atapi_flag = (opts & (1 << 5)) != 0;
 
-        let mut prdbc = 0u32;
+        if debug {
+            eprintln!(
+                "[rqem-ahci] port={} slot={} cmd={:#04x} atapi={} prdtl={}",
+                self.index, slot, cmd, atapi_flag, prdtl
+            );
+        }
+
+        let mut prdbc: u32 = 0;
         let mut is_pio = false;
         let mut ok = true;
 
-        if is_atapi || cmd == 0xA0 {
-            let mut acmd = [0u8; 16];
-            if mem.read_bytes(ctba + 0x40, &mut acmd).is_ok() {
+        if atapi_flag || cmd == 0xA0 {
+            if !self.is_cdrom {
+                // ATA disk rejects PACKET command with ABRT
+                ok = false;
+            } else {
+                let mut acmd = [0u8; 16];
+                let _ = mem.read_bytes(ctba + 0x40, &mut acmd);
                 match acmd[0] {
-                    0x00 | 0x1E | 0x35 => {} // TEST UNIT READY / PREVENT ALLOW / SYNC
+                    0x00 | 0x1B => {} // TEST UNIT READY / START STOP UNIT
                     0x12 => {
-                        // INQUIRY
                         let mut inq = [0u8; 36];
                         inq[0] = 0x05; // CD/DVD
                         inq[1] = 0x80; // Removable
@@ -247,7 +280,6 @@ impl AhciPci {
                         is_pio = true;
                     }
                     0x25 => {
-                        // READ CAPACITY(10)
                         let blocks =
                             (self.backend.size_bytes() / ATAPI_SECTOR_SIZE).saturating_sub(1);
                         let last_lba = blocks.min(u32::MAX as u64) as u32;
@@ -301,11 +333,27 @@ impl AhciPci {
             let cnt16 = if cnt16_raw == 0 { 65536 } else { cnt16_raw };
 
             match cmd {
-                0xEC | 0xA1 => {
-                    let id = self.build_identify(cmd == 0xA1);
-                    let mut tmp = Vec::new();
-                    prdbc = self.prdt_transfer(mem, ctba, prdtl, &id, true, &mut tmp);
-                    is_pio = true;
+                0xEC => {
+                    if self.is_cdrom {
+                        // ATAPI device rejects IDENTIFY DEVICE (0xEC) with ABRT
+                        ok = false;
+                    } else {
+                        let id = self.build_identify(false);
+                        let mut tmp = Vec::new();
+                        prdbc = self.prdt_transfer(mem, ctba, prdtl, &id, true, &mut tmp);
+                        is_pio = true;
+                    }
+                }
+                0xA1 => {
+                    if !self.is_cdrom {
+                        // ATA hard disk MUST reject IDENTIFY PACKET DEVICE (0xA1) with ABRT
+                        ok = false;
+                    } else {
+                        let id = self.build_identify(true);
+                        let mut tmp = Vec::new();
+                        prdbc = self.prdt_transfer(mem, ctba, prdtl, &id, true, &mut tmp);
+                        is_pio = true;
+                    }
                 }
                 0x20 | 0xC8 | 0x24 | 0x25 => {
                     let (lba, count) = if matches!(cmd, 0x24 | 0x25) {
@@ -313,13 +361,22 @@ impl AhciPci {
                     } else {
                         (lba28, cnt8)
                     };
-                    let bytes = (count * SECTOR_SIZE).min(16 * 1024 * 1024) as usize;
+                    if matches!(cmd, 0x20 | 0x24) {
+                        is_pio = true;
+                    }
+                    let bytes = (count * SECTOR_SIZE).min(32 * 1024 * 1024) as usize;
                     let mut data = vec![0u8; bytes];
                     if self.backend.read_at(lba * SECTOR_SIZE, &mut data).is_ok() {
                         let mut tmp = Vec::new();
                         prdbc = self.prdt_transfer(mem, ctba, prdtl, &data, true, &mut tmp);
                     } else {
                         ok = false;
+                    }
+                    if debug {
+                        eprintln!(
+                            "[rqem-ahci] port={} READ cmd={:#04x} lba={} count={} prdtl={} prdbc={} ok={}",
+                            self.index, cmd, lba, count, prdtl, prdbc, ok
+                        );
                     }
                 }
                 0x30 | 0xCA | 0x34 | 0x35 => {
@@ -328,7 +385,10 @@ impl AhciPci {
                     } else {
                         (lba28, cnt8)
                     };
-                    let bytes = (count * SECTOR_SIZE).min(16 * 1024 * 1024) as usize;
+                    if matches!(cmd, 0x30 | 0x34) {
+                        is_pio = true;
+                    }
+                    let bytes = (count * SECTOR_SIZE).min(32 * 1024 * 1024) as usize;
                     let mut in_data = Vec::new();
                     prdbc = self.prdt_transfer(mem, ctba, prdtl, &[], false, &mut in_data);
                     in_data.truncate(bytes);
@@ -340,12 +400,14 @@ impl AhciPci {
                     let _ = self.backend.flush();
                 }
                 0xEF | 0xE5 | 0x00 | 0x91 => {} // SET FEATURES / CHECK POWER / NOP
-                _ => {}
+                _ => {
+                    ok = false;
+                }
             }
         }
 
         let _ = mem.write_bytes(hdr_gpa + 4, &prdbc.to_le_bytes());
-        if is_pio {
+        if ok && is_pio {
             self.write_pio_setup_fis(mem, prdbc as u16);
             self.px_is |= PORT_IS_PSS;
         }
@@ -354,36 +416,109 @@ impl AhciPci {
         self.px_tfd = status as u32 | ((err as u32) << 8);
         self.write_d2h_fis(mem, status, err);
         self.px_is |= PORT_IS_DHRS;
-        self.is_global |= 1;
+        true
+    }
+}
+
+pub struct AhciPci {
+    ports: Vec<AhciPort>,
+    irq_line: u8,
+    ghc: u32,
+    is_global: u32,
+    debug: bool,
+}
+
+impl AhciPci {
+    pub fn new(backend: Box<dyn BlockDevice>, is_cdrom: bool, serial: &str) -> Self {
+        Self::new_ports(
+            vec![AhciPortConfig {
+                backend,
+                is_cdrom,
+                serial: serial.to_string(),
+            }],
+            false,
+        )
+    }
+
+    pub fn new_ports(configs: Vec<AhciPortConfig>, debug: bool) -> Self {
+        let ports = configs
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| AhciPort::new(i, c))
+            .collect();
+        Self {
+            ports,
+            irq_line: AHCI_IRQ,
+            ghc: GHC_AE,
+            is_global: 0,
+            debug,
+        }
+    }
+
+    fn update_irq(&self, ctx: &mut BusCtx<'_>) {
+        let pending =
+            (self.ghc & GHC_IE) != 0 && self.ports.iter().any(|p| (p.px_is & p.px_ie) != 0);
+        if pending {
+            ctx.irq.raise(self.irq_line);
+        } else {
+            ctx.irq.lower(self.irq_line);
+        }
     }
 }
 
 impl MmioDevice for AhciPci {
     fn mmio_read(&mut self, off: u64, size: u8, _ctx: &mut BusCtx<'_>) -> u64 {
-        let word: u32 = match off & !3 {
-            // Generic Host Control
-            0x00 => 0xC020_1F00, // CAP: 64-bit, 1 port (NCS=31, NP=0)
-            0x04 => self.ghc,
-            0x08 => self.is_global,
-            0x0C => 1,           // PI: port 0 implemented
-            0x10 => 0x0001_0300, // VS: AHCI 1.3
-            0x24 => 0x0000_0001, // CAP2
-            // Port 0 (0x100..0x180)
-            0x100 => self.clb as u32,
-            0x104 => (self.clb >> 32) as u32,
-            0x108 => self.fb as u32,
-            0x10C => (self.fb >> 32) as u32,
-            0x110 => self.px_is,
-            0x114 => self.px_ie,
-            0x118 => self.px_cmd,
-            0x120 => self.px_tfd,
-            0x124 => self.port_sig(),
-            0x128 => 0x0000_0133, // SSTS: device present + Gen3 comm
-            0x12C => 0x0000_0300, // SCTL
-            0x130 => self.px_serr,
-            0x134 => 0,
-            0x138 => self.px_ci,
-            _ => 0,
+        let aligned = off & !3;
+        let np = self.ports.len().saturating_sub(1) as u32 & 0x1F;
+        let pi = if self.ports.is_empty() {
+            0
+        } else {
+            (1u32 << self.ports.len().min(32)) - 1
+        };
+
+        let word: u32 = if aligned < 0x100 {
+            match aligned {
+                0x00 => 0x8020_1F00 | np, // CAP: 64-bit, SAM, NCS=31, NP=ports-1 (no NCQ)
+                0x04 => self.ghc,
+                0x08 => {
+                    let dyn_is = self.ports.iter().enumerate().fold(0u32, |acc, (i, p)| {
+                        if (p.px_is & p.px_ie) != 0 {
+                            acc | (1u32 << i)
+                        } else {
+                            acc
+                        }
+                    });
+                    self.is_global | dyn_is
+                }
+                0x0C => pi,          // PI: exact implemented ports
+                0x10 => 0x0001_0300, // VS: AHCI 1.3
+                0x24 => 0x0000_0001, // CAP2
+                _ => 0,
+            }
+        } else {
+            let port_idx = ((aligned - 0x100) / 0x80) as usize;
+            let port_off = (aligned - 0x100) % 0x80;
+            if let Some(p) = self.ports.get(port_idx) {
+                match port_off {
+                    0x00 => p.clb as u32,
+                    0x04 => (p.clb >> 32) as u32,
+                    0x08 => p.fb as u32,
+                    0x0C => (p.fb >> 32) as u32,
+                    0x10 => p.px_is,
+                    0x14 => p.px_ie,
+                    0x18 => p.px_cmd,
+                    0x20 => p.px_tfd,
+                    0x24 => p.port_sig(),
+                    0x28 => p.ssts(),
+                    0x2C => p.px_sctl,
+                    0x30 => p.px_serr,
+                    0x34 => 0,
+                    0x38 => p.px_ci,
+                    _ => 0,
+                }
+            } else {
+                0
+            }
         };
         let shift = ((off & 3) as u32) * 8;
         let mask = match size {
@@ -391,67 +526,97 @@ impl MmioDevice for AhciPci {
             2 => 0xFFFF,
             _ => 0xFFFF_FFFF,
         };
-        ((word >> shift) & mask) as u64
+        let res = ((word >> shift) & mask) as u64;
+        if self.debug {
+            eprintln!("[rqem-ahci] read off={off:#x} size={size} -> {res:#x}");
+        }
+        res
     }
 
-    fn mmio_write(&mut self, off: u64, _size: u8, val: u64, ctx: &mut BusCtx<'_>) {
+    fn mmio_write(&mut self, off: u64, size: u8, val: u64, ctx: &mut BusCtx<'_>) {
         let v = val as u32;
-        match off & !3 {
-            0x04 => {
-                if v & GHC_HR != 0 {
-                    self.ghc = GHC_AE;
-                    self.is_global = 0;
-                    self.px_is = 0;
-                    self.px_ie = 0;
-                    self.px_cmd = 0;
-                    self.px_ci = 0;
-                    self.px_tfd = 0x50;
-                } else {
-                    self.ghc = (v & GHC_IE) | GHC_AE;
+        let aligned = off & !3;
+        if self.debug {
+            eprintln!("[rqem-ahci] write off={off:#x} size={size} val={val:#x}");
+        }
+        if aligned < 0x100 {
+            match aligned {
+                0x04 => {
+                    if v & GHC_HR != 0 {
+                        self.ghc = GHC_AE;
+                        self.is_global = 0;
+                        for p in &mut self.ports {
+                            p.reset();
+                        }
+                    } else {
+                        self.ghc = (v & GHC_IE) | GHC_AE;
+                    }
+                    self.update_irq(ctx);
                 }
-                self.update_irq(ctx);
-            }
-            0x08 => {
-                self.is_global &= !v;
-                self.update_irq(ctx);
-            }
-            0x100 => self.clb = (self.clb & !0xFFFF_FFFF) | (v as u64),
-            0x104 => self.clb = (self.clb & 0xFFFF_FFFF) | ((v as u64) << 32),
-            0x108 => self.fb = (self.fb & !0xFFFF_FFFF) | (v as u64),
-            0x10C => self.fb = (self.fb & 0xFFFF_FFFF) | ((v as u64) << 32),
-            0x110 => {
-                self.px_is &= !v;
-                if self.px_is == 0 {
-                    self.is_global &= !1;
+                0x08 => {
+                    self.is_global &= !v;
+                    self.update_irq(ctx);
                 }
-                self.update_irq(ctx);
+                _ => {}
             }
-            0x114 => {
-                self.px_ie = v;
-                self.update_irq(ctx);
-            }
-            0x118 => {
-                let mut cmd = v & !(PORT_CMD_CR | PORT_CMD_FR);
-                if cmd & PORT_CMD_ST != 0 {
-                    cmd |= PORT_CMD_CR;
+            return;
+        }
+
+        let port_idx = ((aligned - 0x100) / 0x80) as usize;
+        let port_off = (aligned - 0x100) % 0x80;
+        let debug = self.debug;
+        if let Some(p) = self.ports.get_mut(port_idx) {
+            match port_off {
+                0x00 => p.clb = (p.clb & !0xFFFF_FFFF) | (v as u64),
+                0x04 => p.clb = (p.clb & 0xFFFF_FFFF) | ((v as u64) << 32),
+                0x08 => p.fb = (p.fb & !0xFFFF_FFFF) | (v as u64),
+                0x0C => p.fb = (p.fb & 0xFFFF_FFFF) | ((v as u64) << 32),
+                0x10 => {
+                    p.px_is &= !v;
+                    if p.px_is == 0 {
+                        self.is_global &= !(1u32 << port_idx);
+                    }
+                    self.update_irq(ctx);
                 }
-                if cmd & PORT_CMD_FRE != 0 {
-                    cmd |= PORT_CMD_FR;
+                0x14 => {
+                    p.px_ie = v;
+                    self.update_irq(ctx);
                 }
-                self.px_cmd = cmd;
-            }
-            0x130 => self.px_serr &= !v,
-            0x138 => {
-                let issued = v;
-                for slot in 0..32u32 {
-                    if issued & (1 << slot) != 0 {
-                        self.execute_slot(slot, ctx.mem);
+                0x18 => {
+                    let mut cmd = v & !(PORT_CMD_CR | PORT_CMD_FR);
+                    if cmd & PORT_CMD_ST != 0 {
+                        cmd |= PORT_CMD_CR;
+                    }
+                    if cmd & PORT_CMD_FRE != 0 {
+                        cmd |= PORT_CMD_FR;
+                    }
+                    p.px_cmd = cmd;
+                }
+                0x2C => {
+                    let prev_det = p.px_sctl & 0x0F;
+                    p.px_sctl = v;
+                    if prev_det == 1 && (v & 0x0F) == 0 {
+                        // COMRESET deasserted -> device ready
+                        p.px_tfd = 0x0000_0050;
+                        p.px_serr = 0;
                     }
                 }
-                self.px_ci = 0;
-                self.update_irq(ctx);
+                0x30 => p.px_serr &= !v,
+                0x38 => {
+                    let mut any_done = false;
+                    for slot in 0..32u32 {
+                        if (v & (1 << slot)) != 0 && p.execute_slot(slot, ctx.mem, debug) {
+                            any_done = true;
+                        }
+                    }
+                    p.px_ci = 0;
+                    if any_done {
+                        self.is_global |= 1u32 << port_idx;
+                    }
+                    self.update_irq(ctx);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -459,58 +624,211 @@ impl MmioDevice for AhciPci {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rqem_block::RawImage;
+    use rqem_block::BlockResult;
     use rqem_core::IrqRouter;
+
+    struct MemDisk(Vec<u8>);
+    impl BlockDevice for MemDisk {
+        fn size_bytes(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> BlockResult<()> {
+            let s = offset as usize;
+            buf.copy_from_slice(&self.0[s..s + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> BlockResult<()> {
+            let s = offset as usize;
+            self.0[s..s + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> BlockResult<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn ahci_identify_and_read_dma_ext() {
-        let path = std::env::temp_dir().join("rqem_ahci_test.raw");
         let mut disk = vec![0u8; 4096];
-        disk[0..8].copy_from_slice(b"AHCI_OK!");
-        std::fs::write(&path, disk).unwrap();
-        let backend = Box::new(RawImage::open(&path).unwrap());
-        let mut ahci = AhciPci::new(backend, false, "AHCI-TEST");
-
-        let mut mem = GuestMemory::new(256 * 1024);
+        disk[512..524].copy_from_slice(b"AHCI_SECTOR1");
+        let mut ahci = AhciPci::new(Box::new(MemDisk(disk)), false, "TEST-AHCI");
+        let mut ram = GuestMemory::new(0x20_000);
         let mut irq = IrqRouter::default();
         let mut ctx = BusCtx {
+            mem: &mut ram,
             irq: &mut irq,
-            mem: &mut mem,
         };
 
-        // Enable AHCI + interrupts, set CLB=0x10000, FB=0x12000, enable FRE+ST.
-        ahci.mmio_write(0x04, 4, (GHC_AE | GHC_IE) as u64, &mut ctx);
-        ahci.mmio_write(0x100, 4, 0x10000, &mut ctx);
-        ahci.mmio_write(0x108, 4, 0x12000, &mut ctx);
-        ahci.mmio_write(0x114, 4, PORT_IS_DHRS as u64, &mut ctx);
+        assert_eq!(ahci.mmio_read(0x00, 4, &mut ctx) & 0x1F, 0); // CAP.NP = 0 (1 port)
+        assert_eq!(ahci.mmio_read(0x0C, 4, &mut ctx), 1); // PI = 0x1
+        assert_eq!(ahci.mmio_read(0x124, 4, &mut ctx), 0x0000_0101); // ATA signature
+
+        ahci.mmio_write(0x100, 4, 0x1000, &mut ctx);
+        ahci.mmio_write(0x108, 4, 0x2000, &mut ctx);
         ahci.mmio_write(0x118, 4, (PORT_CMD_ST | PORT_CMD_FRE) as u64, &mut ctx);
 
-        // Build Command Header 0: CFL=5, PRDTL=1, CTBA=0x14000.
-        let mut hdr = [0u8; 32];
-        hdr[0..2].copy_from_slice(&5u16.to_le_bytes());
-        hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
-        hdr[8..16].copy_from_slice(&0x14000u64.to_le_bytes());
-        ctx.mem.write_bytes(0x10000, &hdr).unwrap();
-
-        // Command FIS: READ DMA EXT (0x25) at LBA 0, count 1.
-        let mut cfis = [0u8; 64];
-        cfis[0] = 0x27;
-        cfis[2] = 0x25;
-        cfis[12] = 1;
-        ctx.mem.write_bytes(0x14000, &cfis).unwrap();
-
-        // PRDT[0]: DBA=0x20000, DBC=511 (512 bytes).
-        let mut prdt = [0u8; 16];
-        prdt[0..8].copy_from_slice(&0x20000u64.to_le_bytes());
-        prdt[12..16].copy_from_slice(&511u32.to_le_bytes());
-        ctx.mem.write_bytes(0x14080, &prdt).unwrap();
-
+        // Slot 0: IDENTIFY PACKET DEVICE (0xA1) on ATA disk MUST fail (status=0x51, err=0x04)
+        ctx.mem.write_uint(0x1000, 4, 1 << 16).unwrap();
+        ctx.mem.write_uint(0x1008, 8, 0x3000).unwrap();
+        ctx.mem.write_uint(0x3000, 4, 0x00A1_8027).unwrap();
+        ctx.mem.write_uint(0x3080, 8, 0x4000).unwrap();
+        ctx.mem.write_uint(0x308C, 4, 511).unwrap();
         ahci.mmio_write(0x138, 4, 1, &mut ctx);
-        let mut out = [0u8; 8];
-        ctx.mem.read_bytes(0x20000, &mut out).unwrap();
-        assert_eq!(&out, b"AHCI_OK!");
-        assert_ne!(ahci.mmio_read(0x110, 4, &mut ctx) & PORT_IS_DHRS as u64, 0);
+        assert_eq!(ahci.mmio_read(0x120, 4, &mut ctx) & 0xFF, 0x51);
 
-        let _ = std::fs::remove_file(path);
+        // Slot 0: IDENTIFY DEVICE (0xEC) succeeds
+        ctx.mem.write_uint(0x3000, 4, 0x00EC_8027).unwrap();
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        assert_eq!(ahci.mmio_read(0x120, 4, &mut ctx) & 0xFF, 0x50);
+        let mut id = [0u8; 512];
+        ctx.mem.read_bytes(0x4000, &mut id).unwrap();
+        assert_eq!(u16::from_le_bytes([id[0], id[1]]), 0x0040);
+
+        // Slot 0: READ DMA EXT (0x25) LBA 1
+        ctx.mem.write_uint(0x3000, 4, 0x0025_8027).unwrap();
+        ctx.mem.write_uint(0x3004, 4, 1).unwrap();
+        ctx.mem.write_uint(0x300C, 4, 1).unwrap();
+        ctx.mem.write_uint(0x3080, 8, 0x5000).unwrap();
+        ctx.mem.write_uint(0x308C, 4, 511).unwrap();
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        let mut sec = [0u8; 12];
+        ctx.mem.read_bytes(0x5000, &mut sec).unwrap();
+        assert_eq!(&sec, b"AHCI_SECTOR1");
+    }
+
+    #[test]
+    fn ahci_reads_first_64mib_multi_prd_matching_raw_backing() {
+        const TOTAL_BYTES: usize = 64 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB per command across 256 x 4 KiB PRDs
+        let mut raw = vec![0u8; TOTAL_BYTES];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i >> 12) ^ (i & 0xFF)) as u8;
+        }
+        let expected = raw.clone();
+
+        let mut ahci = AhciPci::new(Box::new(MemDisk(raw)), false, "TEST-64M");
+        let mut ram = GuestMemory::new(2 * 1024 * 1024);
+        let mut irq = IrqRouter::default();
+        let mut ctx = BusCtx {
+            mem: &mut ram,
+            irq: &mut irq,
+        };
+
+        ahci.mmio_write(0x100, 4, 0x1000, &mut ctx);
+        ahci.mmio_write(0x108, 4, 0x2000, &mut ctx);
+        ahci.mmio_write(0x118, 4, (PORT_CMD_ST | PORT_CMD_FRE) as u64, &mut ctx);
+
+        // 256 PRDs x 4 KiB = 1 MiB scatter-gather into 0x10_0000..0x20_0000
+        let prdtl = 256u64;
+        for p in 0..prdtl {
+            ctx.mem
+                .write_uint(0x3080 + p * 16, 8, 0x10_0000 + p * 4096)
+                .unwrap();
+            ctx.mem.write_uint(0x3088 + p * 16, 8, 4095 << 32).unwrap();
+        }
+
+        let mut got = vec![0u8; TOTAL_BYTES];
+        for mb in 0..(TOTAL_BYTES / CHUNK_BYTES) {
+            let lba = (mb * CHUNK_BYTES / 512) as u64;
+            let sectors = (CHUNK_BYTES / 512) as u64;
+            ctx.mem.write_uint(0x1000, 4, (prdtl << 16) | 5).unwrap();
+            ctx.mem.write_uint(0x1008, 8, 0x3000).unwrap();
+            ctx.mem.write_uint(0x3000, 4, 0x0025_8027).unwrap();
+            ctx.mem.write_uint(0x3004, 4, lba & 0x00FF_FFFF).unwrap();
+            ctx.mem
+                .write_uint(0x3008, 4, (lba >> 24) & 0x00FF_FFFF)
+                .unwrap();
+            ctx.mem.write_uint(0x300C, 4, sectors).unwrap();
+            ahci.mmio_write(0x138, 4, 1, &mut ctx);
+            assert_eq!(ahci.mmio_read(0x120, 4, &mut ctx) & 0xFF, 0x50);
+
+            let off = mb * CHUNK_BYTES;
+            ctx.mem
+                .read_bytes(0x10_0000, &mut got[off..off + CHUNK_BYTES])
+                .unwrap();
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn ahci_seabios_lba48_edge_cases_and_prdbc() {
+        // 37 MiB backing disk so we can test 65536 sectors (32 MiB) + unaligned + last-sector boundary.
+        const TOTAL_BYTES: usize = 37 * 1024 * 1024;
+        let mut raw = vec![0u8; TOTAL_BYTES];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i >> 9) ^ (i.wrapping_mul(31))) as u8;
+        }
+        let expected = raw.clone();
+
+        let mut ahci = AhciPci::new(Box::new(MemDisk(raw)), false, "TEST-LBA48");
+        // 33 MiB guest RAM for 32 MiB scatter-gather + tables
+        let mut ram = GuestMemory::new(34 * 1024 * 1024);
+        let mut irq = IrqRouter::default();
+        let mut ctx = BusCtx {
+            mem: &mut ram,
+            irq: &mut irq,
+        };
+
+        ahci.mmio_write(0x100, 4, 0x1000, &mut ctx);
+        ahci.mmio_write(0x108, 4, 0x2000, &mut ctx);
+        ahci.mmio_write(0x118, 4, (PORT_CMD_ST | PORT_CMD_FRE) as u64, &mut ctx);
+
+        // 1) count = 0 (= 65536 sectors = 32 MiB) using 8 x 4 MiB PRDs (DBC = 0x3FFFFF)
+        let prdtl = 8u64;
+        for p in 0..prdtl {
+            ctx.mem
+                .write_uint(0x3080 + p * 16, 8, 0x10_0000 + p * 0x40_0000)
+                .unwrap();
+            ctx.mem
+                .write_uint(0x3088 + p * 16, 8, 0x003F_FFFFu64 << 32)
+                .unwrap();
+        }
+        ctx.mem.write_uint(0x1000, 4, (prdtl << 16) | 5).unwrap();
+        ctx.mem.write_uint(0x1004, 4, 0).unwrap();
+        ctx.mem.write_uint(0x1008, 8, 0x3000).unwrap();
+        ctx.mem.write_uint(0x3000, 4, 0x0025_8027).unwrap();
+        ctx.mem.write_uint(0x3004, 4, 0).unwrap(); // LBA 0
+        ctx.mem.write_uint(0x3008, 4, 0).unwrap();
+        ctx.mem.write_uint(0x300C, 4, 0).unwrap(); // count = 0 -> 65536 sectors
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        assert_eq!(ahci.mmio_read(0x120, 4, &mut ctx) & 0xFF, 0x50);
+        let prdbc_32m = ctx.mem.read_uint(0x1004, 4).unwrap();
+        assert_eq!(prdbc_32m, 32 * 1024 * 1024);
+        let mut buf_32m = vec![0u8; 32 * 1024 * 1024];
+        ctx.mem.read_bytes(0x10_0000, &mut buf_32m).unwrap();
+        assert_eq!(buf_32m, expected[..32 * 1024 * 1024]);
+
+        // 2) Single 4 MiB PRD (DBC = 0x3FFFFF) at unaligned LBA crossing into last MiB
+        let start_lba = 65535u64;
+        let sectors = 8192u64; // 4 MiB
+        ctx.mem.write_uint(0x1000, 4, (1 << 16) | 5).unwrap();
+        ctx.mem.write_uint(0x1004, 4, 0).unwrap();
+        ctx.mem.write_uint(0x3000, 4, 0x0025_8027).unwrap();
+        ctx.mem.write_uint(0x3004, 4, start_lba).unwrap();
+        ctx.mem.write_uint(0x300C, 4, sectors).unwrap();
+        ctx.mem.write_uint(0x3080, 8, 0x10_0000).unwrap();
+        ctx.mem.write_uint(0x3088, 8, 0x003F_FFFFu64 << 32).unwrap();
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        assert_eq!(ctx.mem.read_uint(0x1004, 4).unwrap(), 4 * 1024 * 1024);
+        let mut buf_4m = vec![0u8; 4 * 1024 * 1024];
+        ctx.mem.read_bytes(0x10_0000, &mut buf_4m).unwrap();
+        let off = (start_lba * 512) as usize;
+        assert_eq!(buf_4m, expected[off..off + 4 * 1024 * 1024]);
+
+        // 3) PRD smaller than sector count: 2 sectors (1024 B) requested, 512 B PRD -> PRDBC == 512
+        ctx.mem.write_uint(0x1000, 4, (1 << 16) | 5).unwrap();
+        ctx.mem.write_uint(0x1004, 4, 0).unwrap();
+        ctx.mem.write_uint(0x3004, 4, 1).unwrap();
+        ctx.mem.write_uint(0x300C, 4, 2).unwrap();
+        ctx.mem.write_uint(0x3088, 8, 511u64 << 32).unwrap();
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        assert_eq!(ctx.mem.read_uint(0x1004, 4).unwrap(), 512);
+
+        // 4) PRD larger than sector count: 1 sector (512 B) requested, 4096 B PRD -> PRDBC == 512
+        ctx.mem.write_uint(0x1004, 4, 0).unwrap();
+        ctx.mem.write_uint(0x300C, 4, 1).unwrap();
+        ctx.mem.write_uint(0x3088, 8, 4095u64 << 32).unwrap();
+        ahci.mmio_write(0x138, 4, 1, &mut ctx);
+        assert_eq!(ctx.mem.read_uint(0x1004, 4).unwrap(), 512);
     }
 }

@@ -960,7 +960,7 @@ impl HypervisorBackend for WhpxBackend {
             let handle = self.cancel_handle();
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                     if !done.load(Ordering::Relaxed) {
                         // Cancel ONLY from this thread: concurrent register
                         // get/set while the VP is running is not safe
@@ -1360,7 +1360,7 @@ impl WhpxBackend {
             let done = std::sync::Arc::clone(&watchdog_done);
             std::thread::spawn(move || {
                 while !done.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                     if !done.load(Ordering::Relaxed) {
                         cancel_partition(cancel_h);
                     }
