@@ -54,7 +54,9 @@ pub fn cancel_partition(handle: u64) {
         return;
     }
     let p = WHV_PARTITION_HANDLE(handle as isize);
-    let _ = unsafe { WHvCancelRunVirtualProcessor(p, VP0, 0) };
+    for vp in 0..16u32 {
+        let _ = unsafe { WHvCancelRunVirtualProcessor(p, vp, 0) };
+    }
 }
 
 /// Wake a halted VP (QEMU `whpx_vcpu_kick_out_of_hlt`): cancel the run and
@@ -84,6 +86,7 @@ pub fn kick_partition(handle: u64) {
 
 struct EmuCtx {
     partition: WHV_PARTITION_HANDLE,
+    vp_index: u32,
     machine: *mut Machine,
     verbose: bool,
     log_left: u32,
@@ -184,7 +187,7 @@ unsafe extern "system" fn get_regs_callback(
     match unsafe {
         WHvGetVirtualProcessorRegisters(
             ctx.partition,
-            VP0,
+            ctx.vp_index,
             registernames,
             registercount,
             registervalues,
@@ -206,7 +209,7 @@ unsafe extern "system" fn set_regs_callback(
     match unsafe {
         WHvSetVirtualProcessorRegisters(
             ctx.partition,
-            VP0,
+            ctx.vp_index,
             registernames,
             registercount,
             registervalues,
@@ -232,8 +235,10 @@ unsafe extern "system" fn translate_callback(
     // otherwise use the v0.1 identity map.
     let mut cr0_val = WHV_REGISTER_VALUE::default();
     let cr0_name = WHvX64RegisterCr0;
-    if unsafe { WHvGetVirtualProcessorRegisters(ctx.partition, VP0, &cr0_name, 1, &mut cr0_val) }
-        .is_ok()
+    if unsafe {
+        WHvGetVirtualProcessorRegisters(ctx.partition, ctx.vp_index, &cr0_name, 1, &mut cr0_val)
+    }
+    .is_ok()
         && (unsafe { cr0_val.Reg64 } & 0x8000_0000) != 0
     {
         let mut res = WHV_TRANSLATE_GVA_RESULT::default();
@@ -241,7 +246,7 @@ unsafe extern "system" fn translate_callback(
         return match unsafe {
             WHvTranslateGva(
                 ctx.partition,
-                VP0,
+                ctx.vp_index,
                 gva,
                 translateflags,
                 &mut res,
@@ -298,8 +303,9 @@ fn reg_segment(
     (name, v)
 }
 
-fn set_regs(
+fn set_regs_vp(
     partition: WHV_PARTITION_HANDLE,
+    vp: u32,
     regs: &[(WHV_REGISTER_NAME, WHV_REGISTER_VALUE)],
 ) -> Result<(), String> {
     let names: Vec<WHV_REGISTER_NAME> = regs.iter().map(|(n, _)| *n).collect();
@@ -307,36 +313,52 @@ fn set_regs(
     unsafe {
         WHvSetVirtualProcessorRegisters(
             partition,
-            VP0,
+            vp,
             names.as_ptr(),
             names.len() as u32,
             values.as_ptr(),
         )
     }
-    .map_err(|e| format!("WHvSetVirtualProcessorRegisters failed: {e:?}"))
+    .map_err(|e| format!("WHvSetVirtualProcessorRegisters(vp={vp}) failed: {e:?}"))
 }
 
-fn get_regs(
+fn get_regs_vp(
     partition: WHV_PARTITION_HANDLE,
+    vp: u32,
     names: &[WHV_REGISTER_NAME],
 ) -> Result<Vec<WHV_REGISTER_VALUE>, String> {
     let mut values = vec![WHV_REGISTER_VALUE::default(); names.len()];
     unsafe {
         WHvGetVirtualProcessorRegisters(
             partition,
-            VP0,
+            vp,
             names.as_ptr(),
             names.len() as u32,
             values.as_mut_ptr(),
         )
     }
-    .map_err(|e| format!("WHvGetVirtualProcessorRegisters failed: {e:?}"))?;
+    .map_err(|e| format!("WHvGetVirtualProcessorRegisters(vp={vp}) failed: {e:?}"))?;
     Ok(values)
+}
+
+fn set_regs(
+    partition: WHV_PARTITION_HANDLE,
+    regs: &[(WHV_REGISTER_NAME, WHV_REGISTER_VALUE)],
+) -> Result<(), String> {
+    set_regs_vp(partition, VP0, regs)
+}
+
+fn get_regs(
+    partition: WHV_PARTITION_HANDLE,
+    names: &[WHV_REGISTER_NAME],
+) -> Result<Vec<WHV_REGISTER_VALUE>, String> {
+    get_regs_vp(partition, VP0, names)
 }
 
 pub struct WhpxBackend {
     partition: WHV_PARTITION_HANDLE,
     emulator: *mut c_void,
+    cpu_count: u8,
     msr_store: HashMap<u32, u64>,
 }
 
@@ -349,15 +371,20 @@ unsafe impl Send for WhpxBackend {}
 
 impl WhpxBackend {
     pub fn new() -> Result<Self, String> {
+        Self::new_with_cpus(1)
+    }
+
+    pub fn new_with_cpus(cpu_count: u8) -> Result<Self, String> {
+        let cpu_count = cpu_count.clamp(1, 16);
         let partition = unsafe { WHvCreatePartition() }.map_err(|e| {
             format!("WHvCreatePartition failed: {e:?} (is the HypervisorPlatform feature enabled?)")
         })?;
 
         let setup = |partition| -> Result<*mut c_void, String> {
-            // ProcessorCount = 1 (must be set before WHvSetupPartition).
+            // ProcessorCount (must be set before WHvSetupPartition).
             let mut prop = WHV_PARTITION_PROPERTY::default();
             unsafe {
-                prop.ProcessorCount = 1;
+                prop.ProcessorCount = cpu_count as u32;
             }
             unsafe {
                 WHvSetPartitionProperty(
@@ -387,8 +414,10 @@ impl WhpxBackend {
             unsafe { WHvSetupPartition(partition) }
                 .map_err(|e| format!("WHvSetupPartition failed: {e:?}"))?;
 
-            unsafe { WHvCreateVirtualProcessor(partition, VP0, 0) }
-                .map_err(|e| format!("WHvCreateVirtualProcessor failed: {e:?}"))?;
+            for vp in 0..cpu_count as u32 {
+                unsafe { WHvCreateVirtualProcessor(partition, vp, 0) }
+                    .map_err(|e| format!("WHvCreateVirtualProcessor(vp={vp}) failed: {e:?}"))?;
+            }
 
             // Instruction emulator with callbacks into the Rust Machine.
             let callbacks = WHV_EMULATOR_CALLBACKS {
@@ -410,6 +439,7 @@ impl WhpxBackend {
             Ok(emulator) => Ok(Self {
                 partition,
                 emulator,
+                cpu_count,
                 msr_store: HashMap::new(),
             }),
             Err(e) => {
@@ -511,6 +541,10 @@ impl WhpxBackend {
     }
 
     fn seed_reset_registers(&self, cs_base: u64, verbose: bool) -> Result<(), String> {
+        self.seed_reset_registers_vp(VP0, cs_base, verbose)
+    }
+
+    fn seed_reset_registers_vp(&self, vp: u32, cs_base: u64, verbose: bool) -> Result<(), String> {
         // Segment attribute packs (WHV_X64_SEGMENT_REGISTER bitfield order:
         // type|nonsystem|dpl|present|reserved|available|long|default|granularity):
         // code, 16-bit: type=0xB, nonsystem=1, present=1 -> 0x9B
@@ -529,8 +563,20 @@ impl WhpxBackend {
             reg_segment(WHvX64RegisterCs, cs_base, 0xFFFF, 0xF000, 0x9B),
             reg_segment(WHvX64RegisterSs, 0, 0xFFFF, 0x0000, 0x93),
         ];
-        set_regs(self.partition, &regs)?;
-        if verbose {
+        set_regs_vp(self.partition, vp, &regs)?;
+        if vp > 0 {
+            // Park APs in StartupSuspend until BSP sends INIT-SIPI-SIPI via LAPIC ICR.
+            let mut act = WHV_REGISTER_VALUE::default();
+            unsafe {
+                act.InternalActivity.AsUINT64 = 1;
+            }
+            set_regs_vp(
+                self.partition,
+                vp,
+                &[(WHvRegisterInternalActivityState, act)],
+            )?;
+        }
+        if verbose && vp == VP0 {
             let read = get_regs(self.partition, &[WHvX64RegisterRip, WHvX64RegisterCs])?;
             unsafe {
                 eprintln!(
@@ -619,23 +665,52 @@ impl WhpxBackend {
         Ok(())
     }
 
-    fn msr_read(&self, msr: u32) -> u64 {
+    fn msr_read_vp(msr_store: &HashMap<u32, u64>, vp: u32, msr: u32) -> u64 {
         match msr {
-            0x0000_001B => 0xFEE0_0800, // IA32_APIC_BASE
-            0x0000_001E => 0,           // IA32_INIT_COUNT (AP)
-            0xC000_0080 => *self.msr_store.get(&msr).unwrap_or(&0x500), // EFER-ish
-            _ => *self.msr_store.get(&msr).unwrap_or(&0),
+            0x0000_001B => {
+                if vp == 0 {
+                    0xFEE0_0900 // IA32_APIC_BASE: BSP=1, APIC_EN=1
+                } else {
+                    0xFEE0_0800 // IA32_APIC_BASE: BSP=0, APIC_EN=1
+                }
+            }
+            0x0000_001E => 0, // IA32_INIT_COUNT (AP)
+            0xC000_0080 => *msr_store.get(&msr).unwrap_or(&0x500), // EFER-ish
+            // Hyper-V synthetic MSRs (for Windows 10/11 and Hyper-V-aware guests)
+            0x4000_0002 => vp as u64, // HV_X64_MSR_VP_INDEX
+            0x4000_0020 => {
+                // HV_X64_MSR_TIME_REF_COUNT (100ns ticks)
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_nanos() / 100) as u64)
+                    .unwrap_or(0)
+            }
+            _ => *msr_store.get(&msr).unwrap_or(&0),
         }
     }
 
-    fn bump_rip(&self, exit: &WHV_RUN_VP_EXIT_CONTEXT, fallback: u64) -> Result<(), String> {
+    fn msr_read(&self, msr: u32) -> u64 {
+        Self::msr_read_vp(&self.msr_store, VP0, msr)
+    }
+
+    fn bump_rip_vp(
+        partition: WHV_PARTITION_HANDLE,
+        vp: u32,
+        exit: &WHV_RUN_VP_EXIT_CONTEXT,
+        fallback: u64,
+    ) -> Result<(), String> {
         let len = (exit.VpContext._bitfield & 0xF) as u64;
         let len = if len == 0 { fallback } else { len };
         let rip = exit.VpContext.Rip;
-        set_regs(
-            self.partition,
+        set_regs_vp(
+            partition,
+            vp,
             &[reg_u64(WHvX64RegisterRip, rip.wrapping_add(len))],
         )
+    }
+
+    fn bump_rip(&self, exit: &WHV_RUN_VP_EXIT_CONTEXT, fallback: u64) -> Result<(), String> {
+        Self::bump_rip_vp(self.partition, VP0, exit, fallback)
     }
 
     /// Execute the single faulting instruction with the rqem-tcg interpreter
@@ -698,19 +773,24 @@ impl WhpxBackend {
 
     /// Clear `HaltSuspend` (QEMU `whpx_vcpu_kick_out_of_hlt`), called on
     /// the vCPU thread between runs only.
-    fn clear_halt_suspend(&self) {
-        if let Ok(mut values) = get_regs(self.partition, &[WHvRegisterInternalActivityState]) {
+    fn clear_halt_suspend_vp(partition: WHV_PARTITION_HANDLE, vp: u32) {
+        if let Ok(mut values) = get_regs_vp(partition, vp, &[WHvRegisterInternalActivityState]) {
             let bits = unsafe { values[0].InternalActivity.AsUINT64 };
             if bits & 0b010 != 0 {
                 unsafe {
                     values[0].InternalActivity.AsUINT64 = bits & !0b010;
                 }
-                let _ = set_regs(
-                    self.partition,
+                let _ = set_regs_vp(
+                    partition,
+                    vp,
                     &[(WHvRegisterInternalActivityState, values[0])],
                 );
             }
         }
+    }
+
+    fn clear_halt_suspend(&self) {
+        Self::clear_halt_suspend_vp(self.partition, VP0);
     }
 
     fn request_external_interrupt(&self, vector: u8) -> Result<(), String> {
@@ -737,7 +817,9 @@ impl Drop for WhpxBackend {
         if !self.emulator.is_null() {
             let _ = unsafe { WHvEmulatorDestroyEmulator(self.emulator as *const c_void) };
         }
-        let _ = unsafe { WHvDeleteVirtualProcessor(self.partition, VP0) };
+        for vp in 0..self.cpu_count as u32 {
+            let _ = unsafe { WHvDeleteVirtualProcessor(self.partition, vp) };
+        }
         let _ = unsafe { WHvDeletePartition(self.partition) };
     }
 }
@@ -819,12 +901,23 @@ impl HypervisorBackend for WhpxBackend {
 
         let mut emu_ctx = EmuCtx {
             partition: self.partition,
+            vp_index: VP0,
             machine: machine as *mut Machine,
             verbose: opts.verbose,
             log_left: 25,
             set_regs_count: 0,
         };
         let emu_ctx_ptr = &mut emu_ctx as *mut EmuCtx as *const c_void;
+
+        // If SMP > 1, seed APs (in StartupSuspend waiting for INIT-SIPI-SIPI)
+        // and spawn dedicated host threads per AP sharing `machine` via a
+        // lightweight exit-only Mutex.
+        if self.cpu_count > 1 {
+            for vp in 1..self.cpu_count as u32 {
+                self.seed_reset_registers_vp(vp, 0xFFFF_0000, false)?;
+            }
+            return self.run_smp(machine, opts);
+        }
 
         let mut stats = RunStats::default();
         let mut irq_error_logged = false;
@@ -1184,6 +1277,389 @@ impl HypervisorBackend for WhpxBackend {
                     return Err(format!(
                         "unexpected WHPX exit reason {} at rip={:#x} after {} exits",
                         other.0, exit.VpContext.Rip, stats.exits
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl WhpxBackend {
+    fn interp_fallback_vp(
+        partition: WHV_PARTITION_HANDLE,
+        vp: u32,
+        exit: &WHV_RUN_VP_EXIT_CONTEXT,
+        machine: &mut Machine,
+    ) -> Result<(), String> {
+        use rqem_tcg::interp::Interpreter;
+
+        let cs_base = exit.VpContext.Cs.Base;
+        let linear = cs_base.wrapping_add(exit.VpContext.Rip);
+        let names = [
+            WHvX64RegisterRax,
+            WHvX64RegisterRcx,
+            WHvX64RegisterRdx,
+            WHvX64RegisterRbx,
+            WHvX64RegisterRsp,
+            WHvX64RegisterRbp,
+            WHvX64RegisterRsi,
+            WHvX64RegisterRdi,
+            WHvX64RegisterR8,
+            WHvX64RegisterR9,
+            WHvX64RegisterR10,
+            WHvX64RegisterR11,
+            WHvX64RegisterR12,
+            WHvX64RegisterR13,
+            WHvX64RegisterR14,
+            WHvX64RegisterR15,
+            WHvX64RegisterRflags,
+        ];
+        let current = get_regs_vp(partition, vp, &names)?;
+        let mut cpu = Interpreter::new_with_rip(linear);
+        for i in 0..16 {
+            cpu.regs.gpr[i] = unsafe { current[i].Reg64 };
+        }
+        let cur_rflags = unsafe { current[16].Reg64 };
+        cpu.regs.rflags = cur_rflags;
+        cpu.step(machine)
+            .map_err(|e| format!("interpreter step at {linear:#x}: {e}"))?;
+
+        let mut out = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            if i < 16 {
+                out.push(reg_u64(*name, cpu.regs.gpr[i]));
+            }
+        }
+        let new_rflags = (cur_rflags & !0x40) | if cpu.zf { 0x40 } else { 0 };
+        out.push(reg_u64(WHvX64RegisterRflags, new_rflags));
+        out.push(reg_u64(
+            WHvX64RegisterRip,
+            cpu.regs.rip.wrapping_sub(cs_base),
+        ));
+        set_regs_vp(partition, vp, &out)
+    }
+
+    fn run_smp(&mut self, machine: &mut Machine, opts: &RunOptions) -> Result<RunStats, String> {
+        let watchdog_done = std::sync::Arc::new(AtomicBool::new(false));
+        struct SmpDoneGuard {
+            done: std::sync::Arc<AtomicBool>,
+            cancel_handle: u64,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for SmpDoneGuard {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Relaxed);
+                cancel_partition(self.cancel_handle);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let cancel_h = self.cancel_handle();
+        let watchdog_thread = {
+            let done = std::sync::Arc::clone(&watchdog_done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if !done.load(Ordering::Relaxed) {
+                        cancel_partition(cancel_h);
+                    }
+                }
+            })
+        };
+        let _done_guard = SmpDoneGuard {
+            done: watchdog_done,
+            cancel_handle: cancel_h,
+            handle: Some(watchdog_thread),
+        };
+
+        let partition_raw = self.partition.0 as usize;
+        let cpu_count = self.cpu_count;
+        let machine_lock = std::sync::Mutex::new(machine);
+        let msr_lock = std::sync::Mutex::new(&mut self.msr_store);
+        let ap_stop = AtomicBool::new(false);
+
+        let bsp_res = std::thread::scope(|s| {
+            let mut ap_handles = Vec::new();
+            for vp in 1..cpu_count as u32 {
+                let m_ref = &machine_lock;
+                let msr_ref = &msr_lock;
+                let stop_ref = &ap_stop;
+                ap_handles.push(s.spawn(move || {
+                    let p = WHV_PARTITION_HANDLE(partition_raw as isize);
+                    Self::run_vp_smp(p, vp, false, m_ref, msr_ref, opts, stop_ref)
+                }));
+            }
+
+            let p = WHV_PARTITION_HANDLE(partition_raw as isize);
+            let res = Self::run_vp_smp(p, VP0, true, &machine_lock, &msr_lock, opts, &ap_stop);
+            ap_stop.store(true, Ordering::Relaxed);
+            cancel_partition(cancel_h);
+            for h in ap_handles {
+                let _ = h.join();
+            }
+            res
+        });
+
+        bsp_res
+    }
+
+    fn run_vp_smp(
+        partition: WHV_PARTITION_HANDLE,
+        vp: u32,
+        is_bsp: bool,
+        machine_lock: &std::sync::Mutex<&mut Machine>,
+        msr_lock: &std::sync::Mutex<&mut HashMap<u32, u64>>,
+        opts: &RunOptions,
+        ap_stop: &AtomicBool,
+    ) -> Result<RunStats, String> {
+        let callbacks = WHV_EMULATOR_CALLBACKS {
+            Size: std::mem::size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
+            Reserved: 0,
+            WHvEmulatorIoPortCallback: Some(io_callback),
+            WHvEmulatorMemoryCallback: Some(memory_callback),
+            WHvEmulatorGetVirtualProcessorRegisters: Some(get_regs_callback),
+            WHvEmulatorSetVirtualProcessorRegisters: Some(set_regs_callback),
+            WHvEmulatorTranslateGvaPage: Some(translate_callback),
+        };
+        let mut emulator: *mut c_void = std::ptr::null_mut();
+        unsafe { WHvEmulatorCreateEmulator(&callbacks, &mut emulator) }
+            .map_err(|e| format!("WHvEmulatorCreateEmulator(vp={vp}) failed: {e:?}"))?;
+        struct EmuGuard(*mut c_void);
+        impl Drop for EmuGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    let _ = unsafe { WHvEmulatorDestroyEmulator(self.0 as *const c_void) };
+                }
+            }
+        }
+        let _emu_guard = EmuGuard(emulator);
+
+        let mut stats = RunStats::default();
+        let mut guest_if = false;
+        let mut exec_interruption_pending = false;
+        let mut exec_interrupt_shadow = false;
+
+        loop {
+            if opts.stop.load(Ordering::Relaxed) || ap_stop.load(Ordering::Relaxed) {
+                stats.end_reason = "stopped by request".into();
+                return Ok(stats);
+            }
+            if is_bsp {
+                if let Some(max) = opts.max_exits {
+                    if stats.exits >= max {
+                        stats.end_reason = format!("exit limit ({max}) reached");
+                        return Ok(stats);
+                    }
+                }
+                let mut m = machine_lock.lock().map_err(|_| "machine lock poisoned")?;
+                m.tick_devices();
+                if guest_if && !exec_interrupt_shadow && !exec_interruption_pending {
+                    if let Some((irq_line, vector)) = m.irq.acknowledge() {
+                        let mut value = WHV_REGISTER_VALUE::default();
+                        unsafe {
+                            value.PendingInterruption.Anonymous._bitfield =
+                                1 | ((vector as u32) << 16);
+                            value.PendingInterruption.Anonymous.ErrorCode = 0;
+                        }
+                        if set_regs_vp(partition, vp, &[(WHvRegisterPendingInterruption, value)])
+                            .is_err()
+                        {
+                            m.irq.eoi(irq_line);
+                            m.irq.raise(irq_line);
+                        }
+                    }
+                }
+            }
+
+            let mut exit = WHV_RUN_VP_EXIT_CONTEXT::default();
+            let hr = unsafe {
+                WHvRunVirtualProcessor(
+                    partition,
+                    vp,
+                    &mut exit as *mut _ as *mut c_void,
+                    std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
+                )
+            };
+            if let Err(e) = hr {
+                return Err(format!(
+                    "WHvRunVirtualProcessor(vp={vp}) failed after {} exits: {e:?}",
+                    stats.exits
+                ));
+            }
+            stats.exits += 1;
+            guest_if = exit.VpContext.Rflags & 0x200 != 0;
+            let exec_bits = unsafe { exit.VpContext.ExecutionState.AsUINT16 };
+            exec_interruption_pending = exec_bits & 0x40 != 0;
+            exec_interrupt_shadow = exec_bits & 0x1000 != 0;
+
+            match exit.ExitReason {
+                x if x == WHvRunVpExitReasonX64IoPortAccess => {
+                    stats.io_exits += 1;
+                    let ctx = unsafe { &exit.Anonymous.IoPortAccess };
+                    let info = unsafe { ctx.AccessInfo.AsUINT32 };
+                    let is_write = info & 1 != 0;
+                    let access_size = ((info >> 1) & 0x7) as u8;
+                    let string_op = (info >> 4) & 1 != 0;
+                    let mut m = machine_lock.lock().map_err(|_| "machine lock poisoned")?;
+                    if string_op {
+                        let mut emu_ctx = EmuCtx {
+                            partition,
+                            vp_index: vp,
+                            machine: &mut **m as *mut Machine,
+                            verbose: opts.verbose,
+                            log_left: 0,
+                            set_regs_count: 0,
+                        };
+                        let status = unsafe {
+                            WHvEmulatorTryIoEmulation(
+                                emulator as *const c_void,
+                                &mut emu_ctx as *mut EmuCtx as *const c_void,
+                                &exit.VpContext,
+                                ctx,
+                            )
+                        }
+                        .map_err(|e| format!("WHvEmulatorTryIoEmulation(vp={vp}): {e:?}"))?;
+                        if (unsafe { status.AsUINT32 } & 1) == 0 {
+                            return Err(format!(
+                                "string I/O unhandled on vp={vp} port={:#x}",
+                                ctx.PortNumber
+                            ));
+                        }
+                    } else if is_write {
+                        m.pio_write(ctx.PortNumber, access_size, ctx.Rax);
+                        Self::bump_rip_vp(partition, vp, &exit, 2)?;
+                    } else {
+                        let v = m.pio_read(ctx.PortNumber, access_size);
+                        let new_rax = match access_size {
+                            1 => (ctx.Rax & !0xFF) | (v & 0xFF),
+                            2 => (ctx.Rax & !0xFFFF) | (v & 0xFFFF),
+                            _ => v & 0xFFFF_FFFF,
+                        };
+                        set_regs_vp(partition, vp, &[reg_u64(WHvX64RegisterRax, new_rax)])?;
+                        Self::bump_rip_vp(partition, vp, &exit, 2)?;
+                    }
+                }
+                x if x == WHvRunVpExitReasonMemoryAccess => {
+                    stats.mmio_exits += 1;
+                    let ctx = unsafe { &exit.Anonymous.MemoryAccess };
+                    let mut m = machine_lock.lock().map_err(|_| "machine lock poisoned")?;
+                    let mut emu_ctx = EmuCtx {
+                        partition,
+                        vp_index: vp,
+                        machine: &mut **m as *mut Machine,
+                        verbose: opts.verbose,
+                        log_left: 0,
+                        set_regs_count: 0,
+                    };
+                    let regs_before = emu_ctx.set_regs_count;
+                    let status = unsafe {
+                        WHvEmulatorTryMmioEmulation(
+                            emulator as *const c_void,
+                            &mut emu_ctx as *mut EmuCtx as *const c_void,
+                            &exit.VpContext,
+                            ctx,
+                        )
+                    }
+                    .map_err(|e| format!("WHvEmulatorTryMmioEmulation(vp={vp}): {e:?}"))?;
+                    let ok = (unsafe { status.AsUINT32 } & 1) != 0;
+                    if !ok && emu_ctx.set_regs_count == regs_before {
+                        Self::interp_fallback_vp(partition, vp, &exit, &mut m)?;
+                    }
+                }
+                x if x == WHvRunVpExitReasonX64Cpuid => {
+                    stats.cpuid_exits += 1;
+                    let ctx = unsafe { exit.Anonymous.CpuidAccess };
+                    let out = unsafe {
+                        WHvGetVirtualProcessorCpuidOutput(
+                            partition,
+                            vp,
+                            ctx.Rax as u32,
+                            ctx.Rcx as u32,
+                        )
+                    }
+                    .map_err(|e| format!("WHvGetVirtualProcessorCpuidOutput(vp={vp}): {e:?}"))?;
+                    set_regs_vp(
+                        partition,
+                        vp,
+                        &[
+                            reg_u64(WHvX64RegisterRax, out.Eax as u64),
+                            reg_u64(WHvX64RegisterRbx, out.Ebx as u64),
+                            reg_u64(WHvX64RegisterRcx, out.Ecx as u64),
+                            reg_u64(WHvX64RegisterRdx, out.Edx as u64),
+                        ],
+                    )?;
+                    Self::bump_rip_vp(partition, vp, &exit, 2)?;
+                }
+                x if x == WHvRunVpExitReasonX64MsrAccess => {
+                    stats.msr_exits += 1;
+                    let ctx = unsafe { exit.Anonymous.MsrAccess };
+                    let is_write = unsafe { ctx.AccessInfo.AsUINT32 } & 1 != 0;
+                    let mut store = msr_lock.lock().map_err(|_| "msr lock poisoned")?;
+                    if is_write {
+                        let value = ctx.Rax | (ctx.Rdx << 32);
+                        store.insert(ctx.MsrNumber, value);
+                        match ctx.MsrNumber {
+                            0xC000_0080 => {
+                                let _ = set_regs_vp(
+                                    partition,
+                                    vp,
+                                    &[reg_u64(WHvX64RegisterEfer, value)],
+                                );
+                            }
+                            0xC000_0102 => {
+                                let _ = set_regs_vp(
+                                    partition,
+                                    vp,
+                                    &[reg_u64(WHvX64RegisterKernelGsBase, value)],
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let value = Self::msr_read_vp(&store, vp, ctx.MsrNumber);
+                        set_regs_vp(
+                            partition,
+                            vp,
+                            &[
+                                reg_u64(WHvX64RegisterRax, value & 0xFFFF_FFFF),
+                                reg_u64(WHvX64RegisterRdx, value >> 32),
+                            ],
+                        )?;
+                    }
+                    Self::bump_rip_vp(partition, vp, &exit, 2)?;
+                }
+                x if x == WHvRunVpExitReasonX64Halt => {
+                    Self::clear_halt_suspend_vp(partition, vp);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                x if x == WHvRunVpExitReasonX64ApicEoi => {
+                    let vector = unsafe { exit.Anonymous.ApicEoi.InterruptVector };
+                    let mut m = machine_lock.lock().map_err(|_| "machine lock poisoned")?;
+                    m.irq.eoi_vector(vector as u8);
+                }
+                x if x == WHvRunVpExitReasonCanceled => {
+                    Self::clear_halt_suspend_vp(partition, vp);
+                }
+                x if x == WHvRunVpExitReasonX64InterruptWindow
+                    || x == WHvRunVpExitReasonX64Rdtsc => {}
+                x if x == WHvRunVpExitReasonException => {
+                    let ctx = unsafe { &exit.Anonymous.VpException };
+                    return Err(format!(
+                        "vp={vp} guest exception type={} rip={:#x}",
+                        ctx.ExceptionType, exit.VpContext.Rip
+                    ));
+                }
+                x if x == WHvRunVpExitReasonUnrecoverableException => {
+                    return Err(format!(
+                        "vp={vp} unrecoverable exception at rip={:#x}",
+                        exit.VpContext.Rip
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "vp={vp} unexpected WHPX exit {} at rip={:#x}",
+                        other.0, exit.VpContext.Rip
                     ));
                 }
             }

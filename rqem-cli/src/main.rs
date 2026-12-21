@@ -14,7 +14,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rqem_accel::{
-    create_backend, whpx_available, HypervisorBackend, InterpreterBackend, RunOptions,
+    create_backend_with_cpus, whpx_available, HypervisorBackend, InterpreterBackend, RunOptions,
 };
 use rqem_core::Machine;
 use rqem_devices::serial::InputQueue;
@@ -42,8 +42,11 @@ OPTIONS:
     --uefi               Boot with UEFI firmware (default: firmware/edk2-x86_64-code.fd).
     --uefi-code <path>   Custom UEFI CODE flash image (mapped below 4 GiB).
     --uefi-vars <path>   Writable UEFI VARS NVRAM image (mapped below CODE, saved on exit).
-    --disk <path>        Disk image (raw or qcow2): virtio-blk PCI device.
-    --cdrom <path>       CD-ROM ISO image: read-only virtio-blk PCI device.
+    --disk <path>        Disk image (qcow2/vdi/vmdk/vhd/vhdx/raw).
+    --cdrom <path>       CD-ROM ISO image (read-only).
+    --ahci               Attach Boot Disk via Intel ICH9 AHCI SATA (/dev/sda) instead of VirtIO-Blk.
+    --tpm                Enable Software TPM 2.0 (CRB MMIO at 0xFED40000).
+    --share <dir>        Share a host directory via VirtIO-9p (mount tag: rqem-share).
     --kernel <path>      Linux bzImage: direct protected-mode boot (protocol >= 2.06),
                          bypassing BIOS. See rqem-core::linux_boot.
     --initrd <path>      Initramfs image (cpio.gz), loaded at top of RAM.
@@ -56,7 +59,7 @@ OPTIONS:
                          fallback. none: no audio device.
     --version            Print version and exit.
     --memory-mib <n>     Guest RAM in MiB (default: 128).
-    --cpus <n>           Virtual CPU count (default: 1; SMP >1 not yet supported).
+    --cpus <n>           Virtual CPU count (1..=16, default: 1).
     --cpu-cap <1..100>   CPU execution cap percentage (default: 100 = unthrottled).
     --hostfwd <h:g>      Forward host TCP 127.0.0.1:<h> to guest 10.0.2.15:<g>.
     --accel <name>       auto (default) | whpx | tcg
@@ -71,12 +74,16 @@ pub struct RunConfig {
     pub uefi: bool,
     pub uefi_code: Option<PathBuf>,
     pub uefi_vars: Option<PathBuf>,
+    pub ahci: bool,
+    pub tpm: bool,
+    pub share: Option<PathBuf>,
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub append: Option<String>,
     pub memory_mib: u64,
+    pub cpus: u8,
     pub cpu_cap_pct: u8,
     pub accel: String,
     pub max_exits: Option<u64>,
@@ -104,12 +111,16 @@ impl Default for RunConfig {
             uefi: false,
             uefi_code: None,
             uefi_vars: None,
+            ahci: false,
+            tpm: false,
+            share: None,
             disk: None,
             cdrom: None,
             kernel: None,
             initrd: None,
             append: None,
             memory_mib: 128,
+            cpus: 1,
             cpu_cap_pct: 100,
             accel: "auto".to_string(),
             max_exits: None,
@@ -137,6 +148,9 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
         match a.as_str() {
             "--bios" => cfg.bios = Some(PathBuf::from(take_value(&mut i, "--bios")?)),
             "--uefi" => cfg.uefi = true,
+            "--ahci" => cfg.ahci = true,
+            "--tpm" => cfg.tpm = true,
+            "--share" => cfg.share = Some(PathBuf::from(take_value(&mut i, "--share")?)),
             "--uefi-code" => {
                 cfg.uefi = true;
                 cfg.uefi_code = Some(PathBuf::from(take_value(&mut i, "--uefi-code")?));
@@ -157,12 +171,11 @@ pub fn parse_args(args: &[String]) -> Result<RunConfig, String> {
             }
             "--cpus" => {
                 let v = take_value(&mut i, "--cpus")?;
-                let n: u32 = v.parse().map_err(|_| format!("bad --cpus '{v}'"))?;
-                if n != 1 {
-                    return Err(format!(
-                        "--cpus {n} is not yet supported (single-vCPU execution only)"
-                    ));
+                let n: u8 = v.parse().map_err(|_| format!("bad --cpus '{v}'"))?;
+                if !(1..=16).contains(&n) {
+                    return Err(format!("--cpus must be between 1 and 16 (got {n})"));
                 }
+                cfg.cpus = n;
             }
             "--max-exits" => {
                 let v = take_value(&mut i, "--max-exits")?;
@@ -519,6 +532,37 @@ fn build_machine(
     // PIIX4 PM (00:01.3), ACPI PM timer (0x600..0x640), and QEMU fw_cfg
     // (with e820 + ACPI table-loader) are exposed for both SeaBIOS and UEFI.
     pci_bus.lock().unwrap().add_piix4_pm();
+    let _ = pci_bus.lock().unwrap().add_uhci();
+    machine.register_pio(
+        rqem_devices::usb::UHCI_IO_BAR_ADDR,
+        0x20,
+        Box::new(rqem_devices::UhciPci::new(Arc::clone(&gui.usb_tablet))),
+    );
+    if cfg.tpm {
+        machine.register_mmio(
+            rqem_devices::tpm::TPM_CRB_BASE,
+            rqem_devices::tpm::TPM_CRB_SIZE,
+            Box::new(rqem_devices::Tpm2Crb::new()),
+        );
+    }
+    if let Some(share_dir) = &cfg.share {
+        if !share_dir.is_dir() {
+            return Err(format!(
+                "--share '{}' is not a directory",
+                share_dir.display()
+            ));
+        }
+        let _ = pci_bus
+            .lock()
+            .unwrap()
+            .add_virtio_9p(share_dir.clone(), "rqem-share");
+    }
+    let _ = pci_bus
+        .lock()
+        .unwrap()
+        .add_virtio_serial(Arc::new(Mutex::new(
+            rqem_devices::VirtioSerialChannel::default(),
+        )));
     machine.register_pio(
         0x600,
         0x40,
@@ -584,7 +628,10 @@ fn build_machine(
     machine.register_pio(
         0x510,
         12,
-        Box::new(rqem_devices::FwCfg::new(ram_bytes as u64)),
+        Box::new(rqem_devices::FwCfg::new_with_cpus(
+            ram_bytes as u64,
+            cfg.cpus,
+        )),
     );
     machine.register_pio(
         0xCF8,
@@ -739,7 +786,7 @@ fn build_machine(
         }
         // Place ACPI tables in the BIOS scan window (0xE0000..0xFFFFF) for
         // direct --kernel boot where no firmware loader runs.
-        let acpi = rqem_core::acpi::build_acpi_bundle(0x000E_1000);
+        let acpi = rqem_core::acpi::build_acpi_bundle_with_cpus(0x000E_1000, cfg.cpus);
         machine
             .write_ram(rqem_core::acpi::ACPI_RSDP_BIOS_GPA, &acpi.rsdp)
             .map_err(|e| format!("writing ACPI RSDP: {e}"))?;
@@ -823,12 +870,21 @@ fn build_machine(
             disk_path.display(),
             backend.size_bytes()
         );
-        let (dev, bar) = pci_bus
-            .lock()
-            .unwrap()
-            .add_virtio_blk(backend, false, "RQEM-HDD-0001")
-            .map_err(|e| format!("adding virtio-blk for {}: {e}", disk_path.display()))?;
-        eprintln!("[rqem] virtio-blk-pci at 00:{dev:02x}.0 BAR0={bar:#x}");
+        if cfg.ahci {
+            let (dev, abar) = pci_bus
+                .lock()
+                .unwrap()
+                .add_ahci(backend, false, "RQEM-SATA-0001")
+                .map_err(|e| format!("adding ahci for {}: {e}", disk_path.display()))?;
+            eprintln!("[rqem] ahci-pci at 00:{dev:02x}.0 ABAR={abar:#x}");
+        } else {
+            let (dev, bar) = pci_bus
+                .lock()
+                .unwrap()
+                .add_virtio_blk(backend, false, "RQEM-HDD-0001")
+                .map_err(|e| format!("adding virtio-blk for {}: {e}", disk_path.display()))?;
+            eprintln!("[rqem] virtio-blk-pci at 00:{dev:02x}.0 BAR0={bar:#x}");
+        }
     }
     if let Some(cdrom_path) = &cfg.cdrom {
         let backend = rqem_block::open_image_readonly(cdrom_path)
@@ -854,19 +910,19 @@ fn build_machine(
     })
 }
 
-fn pick_backend(kind: &str) -> Result<Box<dyn HypervisorBackend>, String> {
+fn pick_backend(kind: &str, cpus: u8) -> Result<Box<dyn HypervisorBackend>, String> {
     match kind {
         "auto" => {
             let (available, diag) = whpx_available();
             if available {
-                if let Ok(b) = create_backend("whpx") {
+                if let Ok(b) = create_backend_with_cpus("whpx", cpus) {
                     return Ok(b);
                 }
             }
             eprintln!("[rqem] WHPX unavailable ({diag}); falling back to TCG interpreter");
             Ok(Box::new(InterpreterBackend))
         }
-        other => create_backend(other),
+        other => create_backend_with_cpus(other, cpus),
     }
 }
 
@@ -962,6 +1018,7 @@ async fn main() -> ExitCode {
         ))),
         vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
         ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+        usb_tablet: Arc::new(Mutex::new(rqem_devices::UsbTabletState::default())),
         net_tx: Arc::new(AtomicU64::new(0)),
         net_rx: Arc::new(AtomicU64::new(0)),
     };
@@ -989,6 +1046,7 @@ async fn main() -> ExitCode {
                     disk: vm.disk,
                     cdrom: vm.cdrom,
                     memory_mib: vm.memory_mib,
+                    cpus: vm.cpus.clamp(1, 16),
                     cpu_cap_pct: vm.cpu_cap_pct.clamp(1, 100),
                     net: if vm.net { "user".into() } else { "none".into() },
                     port_forwards: vm
@@ -1000,6 +1058,8 @@ async fn main() -> ExitCode {
                     accel: vm.accel,
                     uefi: vm.uefi,
                     uefi_vars: vm.uefi_vars,
+                    ahci: vm.ahci,
+                    tpm: vm.tpm,
                     verbose: vm.verbose,
                     ..Default::default()
                 };
@@ -1021,7 +1081,7 @@ async fn main() -> ExitCode {
                         }
                         return Ok(());
                     }
-                    let mut backend = pick_backend(&cfg2.accel)?;
+                    let mut backend = pick_backend(&cfg2.accel, cfg2.cpus)?;
                     eprintln!("[rqem] backend: {}", backend.name());
                     cancel_bg.store(backend.cancel_handle(), Ordering::Release);
                     let opts = RunOptions {
@@ -1129,7 +1189,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut backend = match pick_backend(&cfg.accel) {
+    let mut backend = match pick_backend(&cfg.accel, cfg.cpus) {
         Ok(b) => b,
         Err(e) => {
             stop.store(true, Ordering::Relaxed);
@@ -1349,6 +1409,7 @@ mod tests {
             ))),
             vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
             ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+            usb_tablet: Arc::new(Mutex::new(rqem_devices::UsbTabletState::default())),
             net_tx: Arc::new(AtomicU64::new(0)),
             net_rx: Arc::new(AtomicU64::new(0)),
         };
@@ -1377,6 +1438,7 @@ mod tests {
             ))),
             vga: Arc::new(Mutex::new(rqem_devices::VgaState::new())),
             ps2: Arc::new(Mutex::new(rqem_devices::Ps2State::default())),
+            usb_tablet: Arc::new(Mutex::new(rqem_devices::UsbTabletState::default())),
             net_tx: Arc::new(AtomicU64::new(0)),
             net_rx: Arc::new(AtomicU64::new(0)),
         };

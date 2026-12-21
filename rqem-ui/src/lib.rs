@@ -26,6 +26,7 @@ pub struct GuiResources {
     pub framebuffer: Arc<RwLock<Framebuffer>>,
     pub vga: SharedVgaState,
     pub ps2: Ps2Handle,
+    pub usb_tablet: Arc<std::sync::Mutex<rqem_devices::UsbTabletState>>,
     pub net_tx: Arc<std::sync::atomic::AtomicU64>,
     pub net_rx: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -135,12 +136,15 @@ pub struct VmConfig {
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub memory_mib: u64,
+    pub cpus: u8,
     pub cpu_cap_pct: u8,
     pub net: bool,
     pub audio: bool,
     pub accel: String,
     pub uefi: bool,
     pub uefi_vars: Option<PathBuf>,
+    pub ahci: bool,
+    pub tpm: bool,
     pub verbose: bool,
     pub port_forwards: Vec<String>,
 }
@@ -191,12 +195,15 @@ struct VmProfile {
     disk: Option<PathBuf>,
     cdrom: Option<PathBuf>,
     memory_mib: u64,
+    cpus: u8,
     cpu_cap_pct: u8,
     net: bool,
     audio: bool,
     accel: String,
     uefi: bool,
     uefi_vars: Option<PathBuf>,
+    ahci: bool,
+    tpm: bool,
     verbose: bool,
     port_forwards: Vec<String>,
 }
@@ -293,12 +300,15 @@ impl VmProfile {
             disk: self.disk.clone(),
             cdrom: self.cdrom.clone(),
             memory_mib: self.memory_mib,
+            cpus: self.cpus,
             cpu_cap_pct: self.cpu_cap_pct,
             net: self.net,
             audio: self.audio,
             accel: self.accel.clone(),
             uefi: self.uefi,
             uefi_vars: self.uefi_vars.clone(),
+            ahci: self.ahci,
+            tpm: self.tpm,
             verbose: self.verbose,
             port_forwards: self.port_forwards.clone(),
         }
@@ -312,12 +322,15 @@ impl VmProfile {
             disk: self.disk.clone(),
             cdrom: self.cdrom.clone(),
             memory_mib: self.memory_mib,
+            cpus: self.cpus,
             cpu_cap_pct: self.cpu_cap_pct,
             net: self.net,
             audio: self.audio,
             accel: self.accel.clone(),
             uefi: self.uefi,
             uefi_vars: self.uefi_vars.clone(),
+            ahci: self.ahci,
+            tpm: self.tpm,
             verbose: self.verbose,
             port_forwards: self.port_forwards.clone(),
         }
@@ -331,12 +344,15 @@ impl VmProfile {
             disk: s.disk,
             cdrom: s.cdrom,
             memory_mib: s.memory_mib,
+            cpus: s.cpus,
             cpu_cap_pct: s.cpu_cap_pct,
             net: s.net,
             audio: s.audio,
             accel: s.accel,
             uefi: s.uefi,
             uefi_vars: s.uefi_vars,
+            ahci: s.ahci,
+            tpm: s.tpm,
             verbose: s.verbose,
             port_forwards: s.port_forwards,
         }
@@ -549,12 +565,15 @@ impl RqemApp {
                     disk: None,
                     cdrom: None,
                     memory_mib: 1024,
+                    cpus: 1,
                     cpu_cap_pct: 100,
                     net: true,
                     audio: true,
                     accel: "auto".to_string(),
                     uefi: false,
                     uefi_vars: None,
+                    ahci: false,
+                    tpm: false,
                     verbose: false,
                     port_forwards: Vec::new(),
                 }],
@@ -580,12 +599,15 @@ impl RqemApp {
                     disk: None,
                     cdrom: None,
                     memory_mib: 1024,
+                    cpus: 1,
                     cpu_cap_pct: 100,
                     net: true,
                     audio: true,
                     accel: "auto".to_string(),
                     uefi: false,
                     uefi_vars: None,
+                    ahci: false,
+                    tpm: false,
                     verbose: false,
                     port_forwards: Vec::new(),
                 },
@@ -622,12 +644,15 @@ impl RqemApp {
                             disk: None,
                             cdrom: None,
                             memory_mib: defaults.memory_mib,
+                            cpus: 1,
                             cpu_cap_pct: 100,
                             net: defaults.net,
                             audio: defaults.audio,
                             accel: defaults.accel,
                             uefi: defaults.uefi,
                             uefi_vars: None,
+                            ahci: false,
+                            tpm: false,
                             verbose: false,
                             port_forwards: Vec::new(),
                         }]
@@ -657,12 +682,15 @@ impl RqemApp {
                     disk: None,
                     cdrom: None,
                     memory_mib: 1024,
+                    cpus: 1,
                     cpu_cap_pct: 100,
                     net: true,
                     audio: true,
                     accel: "auto".to_string(),
                     uefi: false,
                     uefi_vars: None,
+                    ahci: false,
+                    tpm: false,
                     verbose: false,
                     port_forwards: Vec::new(),
                 },
@@ -918,6 +946,19 @@ impl RqemApp {
                     }
                     egui::Event::PointerMoved(pos) => {
                         if viewport_rect.contains(*pos) {
+                            let abs_x = (((pos.x - viewport_rect.left())
+                                / viewport_rect.width().max(1.0))
+                            .clamp(0.0, 1.0)
+                                * 32767.0)
+                                .round() as u16;
+                            let abs_y = (((pos.y - viewport_rect.top())
+                                / viewport_rect.height().max(1.0))
+                            .clamp(0.0, 1.0)
+                                * 32767.0)
+                                .round() as u16;
+                            if let Ok(mut tab) = self.res.usb_tablet.lock() {
+                                tab.set_abs(abs_x, abs_y, self.mouse_buttons);
+                            }
                             if let Some(prev) = self.last_mouse_pos {
                                 let dx = (pos.x - prev.x).round() as i32;
                                 let dy = (pos.y - prev.y).round() as i32;
@@ -944,6 +985,19 @@ impl RqemApp {
                             self.mouse_buttons |= bit;
                         } else {
                             self.mouse_buttons &= !bit;
+                        }
+                        let abs_x = (((pos.x - viewport_rect.left())
+                            / viewport_rect.width().max(1.0))
+                        .clamp(0.0, 1.0)
+                            * 32767.0)
+                            .round() as u16;
+                        let abs_y = (((pos.y - viewport_rect.top())
+                            / viewport_rect.height().max(1.0))
+                        .clamp(0.0, 1.0)
+                            * 32767.0)
+                            .round() as u16;
+                        if let Ok(mut tab) = self.res.usb_tablet.lock() {
+                            tab.set_abs(abs_x, abs_y, self.mouse_buttons);
                         }
                         inject_mouse_buttons(&self.res.ps2, self.mouse_buttons);
                     }
@@ -1051,12 +1105,15 @@ impl eframe::App for RqemApp {
                             disk: None,
                             cdrom: None,
                             memory_mib: 1024,
+                            cpus: 1,
                             cpu_cap_pct: 100,
                             net: true,
                             audio: true,
                             accel: "auto".to_string(),
                             uefi: false,
                             uefi_vars: None,
+                            ahci: false,
+                            tpm: false,
                             verbose: false,
                             port_forwards: Vec::new(),
                         };
@@ -1984,7 +2041,12 @@ impl eframe::App for RqemApp {
                                                                     ui.end_row();
                                                                 }
                                                                 ui.label("Features");
-                                                                ui.label("I/O APIC (82093AA) · ACPI 2.0+ (SPCR) · UTC RTC");
+                                                                ui.vertical(|ui| {
+                                                                    ui.label("I/O APIC (82093AA) · ACPI 2.0+ (SPCR) · UTC RTC");
+                                                                    ui.add_enabled_ui(!locked, |ui| {
+                                                                        ui.checkbox(&mut p.tpm, "Software TPM 2.0 (CRB MMIO)");
+                                                                    });
+                                                                });
                                                                 ui.end_row();
                                                             });
                                                     }
@@ -1994,7 +2056,18 @@ impl eframe::App for RqemApp {
                                                             .spacing([18.0, 10.0])
                                                             .show(ui, |ui| {
                                                                 ui.label("Processors");
-                                                                ui.label("1 vCPU (SMP >1 not yet implemented)");
+                                                                ui.add_enabled_ui(!locked, |ui| {
+                                                                    let mut cpus = p.cpus as u32;
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Slider::new(&mut cpus, 1..=8)
+                                                                                .suffix(" vCPU"),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        p.cpus = cpus as u8;
+                                                                    }
+                                                                });
                                                                 ui.end_row();
                                                                 ui.label("Execution Cap");
                                                                 ui.add_enabled_ui(!locked, |ui| {
@@ -2040,7 +2113,15 @@ impl eframe::App for RqemApp {
                                                 }
                                             }
                                             SettingsTab::Storage => {
-                                                ui.label(RichText::new("VirtIO 1.0 Storage (PCI 00:05.0)").strong().size(13.5));
+                                                ui.label(RichText::new("Storage Controller & Drives").strong().size(13.5));
+                                                ui.add_space(6.0);
+                                                ui.add_enabled_ui(!locked, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Controller:");
+                                                        ui.selectable_value(&mut p.ahci, false, "VirtIO 1.0 Blk (PCI)");
+                                                        ui.selectable_value(&mut p.ahci, true, "AHCI SATA (Intel ICH9)");
+                                                    });
+                                                });
                                                 ui.add_space(6.0);
                                                 egui::Grid::new("stor_grid")
                                                     .num_columns(2)
@@ -2726,12 +2807,15 @@ mod tests {
             disk: Some(PathBuf::from("a.qcow2")),
             cdrom: None,
             memory_mib: 2048,
+            cpus: 2,
             cpu_cap_pct: 80,
             net: true,
             audio: false,
             accel: "whpx".into(),
             uefi: true,
             uefi_vars: Some(PathBuf::from("vars.fd")),
+            ahci: true,
+            tpm: true,
             verbose: true,
             port_forwards: vec!["2222:22".into()],
         };

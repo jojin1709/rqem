@@ -29,12 +29,15 @@ pub struct SavedVm {
     pub disk: Option<PathBuf>,
     pub cdrom: Option<PathBuf>,
     pub memory_mib: u64,
+    pub cpus: u8,
     pub cpu_cap_pct: u8,
     pub net: bool,
     pub audio: bool,
     pub accel: String,
     pub uefi: bool,
     pub uefi_vars: Option<PathBuf>,
+    pub ahci: bool,
+    pub tpm: bool,
     pub verbose: bool,
     pub port_forwards: Vec<String>,
 }
@@ -124,11 +127,14 @@ pub fn save_profiles_to(path: &Path, vms: &[SavedVm]) {
             out.push_str(&format!("cdrom={}\n", escape(&c.display().to_string())));
         }
         out.push_str(&format!("mem={}\n", vm.memory_mib));
+        out.push_str(&format!("cpus={}\n", vm.cpus.clamp(1, 16)));
         out.push_str(&format!("cpu_cap={}\n", vm.cpu_cap_pct.clamp(1, 100)));
         out.push_str(&format!("net={}\n", vm.net));
         out.push_str(&format!("audio={}\n", vm.audio));
         out.push_str(&format!("accel={}\n", escape(&vm.accel)));
         out.push_str(&format!("uefi={}\n", vm.uefi));
+        out.push_str(&format!("ahci={}\n", vm.ahci));
+        out.push_str(&format!("tpm={}\n", vm.tpm));
         if let Some(v) = &vm.uefi_vars {
             out.push_str(&format!("uefi_vars={}\n", escape(&v.display().to_string())));
         }
@@ -163,12 +169,15 @@ pub fn load_profiles_from(path: &Path) -> Vec<SavedVm> {
                 disk: None,
                 cdrom: None,
                 memory_mib: 1024,
+                cpus: 1,
                 cpu_cap_pct: 100,
                 net: true,
                 audio: true,
                 accel: "auto".to_string(),
                 uefi: false,
                 uefi_vars: None,
+                ahci: false,
+                tpm: false,
                 verbose: false,
                 port_forwards: Vec::new(),
             });
@@ -192,6 +201,11 @@ pub fn load_profiles_from(path: &Path) -> Vec<SavedVm> {
                     vm.memory_mib = m.clamp(128, 16384);
                 }
             }
+            "cpus" => {
+                if let Ok(c) = val.parse::<u8>() {
+                    vm.cpus = c.clamp(1, 16);
+                }
+            }
             "cpu_cap" => {
                 if let Ok(c) = val.parse::<u8>() {
                     vm.cpu_cap_pct = c.clamp(1, 100);
@@ -201,6 +215,8 @@ pub fn load_profiles_from(path: &Path) -> Vec<SavedVm> {
             "audio" => vm.audio = val == "true",
             "accel" => vm.accel = val,
             "uefi" => vm.uefi = val == "true",
+            "ahci" => vm.ahci = val == "true",
+            "tpm" => vm.tpm = val == "true",
             "uefi_vars" if !val.is_empty() => vm.uefi_vars = Some(PathBuf::from(val)),
             "verbose" => vm.verbose = val == "true",
             "fwd" => {
@@ -372,12 +388,15 @@ mod tests {
             disk: Some(PathBuf::from("C:\\VMs\\kali.vdi")),
             cdrom: None,
             memory_mib: 2048,
+            cpus: 2,
             cpu_cap_pct: 75,
             net: true,
             audio: false,
             accel: "whpx".into(),
             uefi: true,
             uefi_vars: None,
+            ahci: false,
+            tpm: true,
             verbose: true,
             port_forwards: vec!["2222:22".into(), "8080:80".into()],
         }];

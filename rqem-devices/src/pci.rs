@@ -79,6 +79,34 @@ pub struct PciFunction {
 }
 
 impl PciFunction {
+    /// Append a standard 64-bit PCI MSI capability (`cap_id = 0x05`, 16 bytes)
+    /// into config space, chaining off the existing capability list.
+    pub fn add_msi_capability(&mut self, cap_off: u8) {
+        let mut p = cap_off as usize;
+        if p + 16 > 256 {
+            return;
+        }
+        // Find tail of existing capability list (or set cap pointer at 0x34).
+        if self.space[0x06] & 0x10 == 0 || self.space[0x34] == 0 {
+            self.space[0x06] |= 0x10;
+            self.space[0x34] = cap_off;
+        } else {
+            let mut cur = self.space[0x34] as usize;
+            while cur != 0 && cur + 2 <= 256 && self.space[cur + 1] != 0 {
+                cur = self.space[cur + 1] as usize;
+            }
+            if cur + 2 <= 256 {
+                self.space[cur + 1] = cap_off;
+            }
+        }
+        self.space[p] = 0x05; // PCI_CAP_ID_MSI
+        self.space[p + 1] = 0x00; // Next = end of list
+                                  // Message Control: 64-bit address capable (bit 7 = 0x0080)
+        self.space[p + 2..p + 4].copy_from_slice(&0x0080u16.to_le_bytes());
+        p += 4;
+        self.space[p..p + 12].fill(0);
+    }
+
     pub fn new(
         bus: u8,
         dev: u8,
@@ -198,6 +226,7 @@ impl PciBus {
         func.space[0x34] = 0x40; // capability pointer
         func.bars[0] = Some(PciBar::mem64(bar_size, bar_addr));
         write_virtio_caps(&mut func.space);
+        func.add_msi_capability(0x88);
         func.sync_bar_space();
         let handler: Arc<Mutex<dyn MmioDevice>> = Arc::new(Mutex::new(
             crate::virtio::VirtioBlkPci::new(backend, readonly, serial),
@@ -230,6 +259,7 @@ impl PciBus {
         // Net layout: NOTIFY needs 2 queue slots (0x1000 stride), so ISR
         // and DEVICE_CFG shift up one page vs the blk layout.
         write_virtio_caps_at(&mut func.space, 0x3000, 0x4000);
+        func.add_msi_capability(0x88);
         func.sync_bar_space();
         let handler: Arc<Mutex<dyn MmioDevice>> =
             Arc::new(Mutex::new(crate::virtio::VirtioNetPci::new(handle, mac)));
@@ -247,6 +277,99 @@ impl PciBus {
                 h.lock().unwrap().tick(ctx);
             }
         }
+    }
+
+    /// Add an Intel ICH9 AHCI (SATA 1.3.1) controller (`8086:2922`):
+    /// BAR5 = ABAR MMIO registers (`0x1000` bytes). Returns `(device_number, abar)`.
+    pub fn add_ahci(
+        &mut self,
+        backend: Box<dyn rqem_block::BlockDevice>,
+        is_cdrom: bool,
+        serial: &str,
+    ) -> Result<(u8, u64), String> {
+        let dev = self.free_slot().ok_or("no free PCI device slot")?;
+        let abar = self.alloc_aperture(0x1000, 0x1000);
+        // Class 01h (Mass Storage), Subclass 06h (SATA), ProgIF 01h (AHCI 1.0)
+        let mut func = PciFunction::new(0, dev, 0, 0x8086, 0x2922, 0x0001_0601, 0x02);
+        func.space[0x3C] = crate::ahci::AHCI_IRQ;
+        func.space[0x3D] = 1;
+        func.bars[5] = Some(PciBar::mem32(0x1000, abar));
+        func.sync_bar_space();
+        let mut entry = PciEntry::new(func);
+        entry.handlers[5] = Some(Arc::new(Mutex::new(crate::ahci::AhciPci::new(
+            backend, is_cdrom, serial,
+        ))));
+        self.entries.push(entry);
+        Ok((dev, abar))
+    }
+
+    /// Add an Intel PIIX3 UHCI USB 1.1 controller (`8086:7020`, BAR4 IO `0xD000..0xD020`).
+    pub fn add_uhci(&mut self) -> Result<u8, String> {
+        let dev = self.free_slot().ok_or("no free PCI device slot")?;
+        // Class 0Ch (Serial Bus), Subclass 03h (USB), ProgIF 00h (UHCI)
+        let mut func = PciFunction::new(0, dev, 0, 0x8086, 0x7020, 0x000C_0300, 0x01);
+        func.space[0x3C] = crate::usb::UHCI_IRQ;
+        func.space[0x3D] = 4; // INTD#
+        func.bars[4] = Some(PciBar::io(0x20, crate::usb::UHCI_IO_BAR_ADDR as u64));
+        func.sync_bar_space();
+        self.entries.push(PciEntry::new(func));
+        Ok(dev)
+    }
+
+    /// Add a modern virtio-9p shared-folder PCI device (`1AF4:1049`).
+    pub fn add_virtio_9p(
+        &mut self,
+        root: std::path::PathBuf,
+        mount_tag: &str,
+    ) -> Result<(u8, u64), String> {
+        let dev = self.free_slot().ok_or("no free PCI device slot")?;
+        let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
+        let bar_addr = self.alloc_aperture(bar_size, bar_size);
+        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1049, 0x0002_8000, 0x01);
+        func.space[0x06] = 0x10;
+        func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        func.space[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
+        func.space[0x3C] = 10;
+        func.space[0x3D] = 1;
+        func.space[0x34] = 0x40;
+        func.bars[0] = Some(PciBar::mem64(bar_size, bar_addr));
+        write_virtio_caps(&mut func.space);
+        func.add_msi_capability(0x88);
+        func.sync_bar_space();
+        let handler: Arc<Mutex<dyn MmioDevice>> = Arc::new(Mutex::new(
+            crate::virtio_ext::Virtio9pPci::new(root, mount_tag),
+        ));
+        let mut entry = PciEntry::new(func);
+        entry.handlers[0] = Some(handler);
+        self.entries.push(entry);
+        Ok((dev, bar_addr))
+    }
+
+    /// Add a modern virtio-serial guest-agent PCI device (`1AF4:1043`).
+    pub fn add_virtio_serial(
+        &mut self,
+        channel: Arc<Mutex<crate::virtio_ext::VirtioSerialChannel>>,
+    ) -> Result<(u8, u64), String> {
+        let dev = self.free_slot().ok_or("no free PCI device slot")?;
+        let bar_size = crate::virtio::VIRTIO_PCI_BAR_SIZE;
+        let bar_addr = self.alloc_aperture(bar_size, bar_size);
+        let mut func = PciFunction::new(0, dev, 0, 0x1AF4, 0x1043, 0x0007_8000, 0x01);
+        func.space[0x06] = 0x10;
+        func.space[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        func.space[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
+        func.space[0x3C] = 11;
+        func.space[0x3D] = 1;
+        func.space[0x34] = 0x40;
+        func.bars[0] = Some(PciBar::mem64(bar_size, bar_addr));
+        write_virtio_caps(&mut func.space);
+        func.add_msi_capability(0x88);
+        func.sync_bar_space();
+        let handler: Arc<Mutex<dyn MmioDevice>> =
+            Arc::new(Mutex::new(crate::virtio_ext::VirtioSerialPci::new(channel)));
+        let mut entry = PciEntry::new(func);
+        entry.handlers[0] = Some(handler);
+        self.entries.push(entry);
+        Ok((dev, bar_addr))
     }
 
     /// Add an Intel ICH AC97 audio controller (8086:2415): BAR0 = IO mixer
@@ -686,6 +809,32 @@ impl MmioDevice for PcieRootComplex {
 mod tests {
     use super::*;
     use rqem_core::{GuestMemory, IrqRouter};
+
+    #[test]
+    fn pci_msi_capability_is_chained_on_virtio() {
+        let mut bus = PciBus::new();
+        let tmp = std::env::temp_dir().join("rqem_pci_msi_test.raw");
+        std::fs::write(&tmp, vec![0u8; 4096]).unwrap();
+        let backend = Box::new(rqem_block::RawImage::open(&tmp).unwrap());
+        let (dev, _) = bus.add_virtio_blk(backend, false, "MSI-TEST").unwrap();
+        // Walk capability list from 0x34 until we find 0x05 (MSI).
+        let mut cap = bus.config_read(0, dev, 0, 0x34, 1) as usize;
+        let mut found_msi = false;
+        for _ in 0..16 {
+            if cap == 0 {
+                break;
+            }
+            let id = bus.config_read(0, dev, 0, cap, 1);
+            if id == 0x05 {
+                found_msi = true;
+                assert_eq!(bus.config_read(0, dev, 0, cap + 2, 2), 0x0080);
+                break;
+            }
+            cap = bus.config_read(0, dev, 0, cap + 1, 1) as usize;
+        }
+        let _ = std::fs::remove_file(tmp);
+        assert!(found_msi, "VirtIO-Blk must expose PCI MSI capability 0x05");
+    }
 
     #[test]
     fn cf8_host_bridge_id() {

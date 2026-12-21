@@ -72,10 +72,17 @@ pub struct SlirpHandle {
 impl SlirpHandle {
     pub fn guest_transmit(&self, frame: Vec<u8>) {
         let len = frame.len() as u64;
+        self.tx_bytes.fetch_add(len, Ordering::Relaxed);
+        if let Some(reply) = try_handle_icmpv6(&frame) {
+            let mut rx = self.from_stack.lock().unwrap();
+            if rx.len() < MAX_FRAME_QUEUE {
+                rx.push_back(reply);
+            }
+            return;
+        }
         let mut q = self.to_stack.lock().unwrap();
         if q.len() < MAX_FRAME_QUEUE {
             q.push_back(frame);
-            self.tx_bytes.fetch_add(len, Ordering::Relaxed);
         }
     }
     pub fn guest_receive(&self) -> Option<Vec<u8>> {
@@ -992,6 +999,104 @@ fn build_dhcp_reply(req: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn icmpv6_checksum(src: &[u8; 16], dst: &[u8; 16], icmp: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in src.as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*chunk) as u32;
+    }
+    for chunk in dst.as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*chunk) as u32;
+    }
+    sum += icmp.len() as u32;
+    sum += 58u32;
+    for chunk in icmp.chunks(2) {
+        let w = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], 0])
+        };
+        sum += w as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Respond to ICMPv6 Router Solicitation (133) and Neighbor Solicitation (135)
+/// for RQEM's virtual IPv6 gateway (`fe80::5054:ff:fe12:3402` / `fd00:10:0:2::/64`)
+/// so Linux guests do not stall on IPv6 DAD/SLAAC timeouts.
+fn try_handle_icmpv6(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < 14 + 40 + 8 {
+        return None;
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != 0x86DD {
+        return None;
+    }
+    let ip6 = &frame[14..];
+    if (ip6[0] >> 4) != 6 || ip6[6] != 58 {
+        return None;
+    }
+    let icmp = &ip6[40..];
+    let icmp_type = icmp[0];
+    let guest_mac: [u8; 6] = frame[6..12].try_into().ok()?;
+    let guest_ip: [u8; 16] = ip6[8..24].try_into().ok()?;
+    let gw_ll: [u8; 16] = [
+        0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x02,
+    ];
+
+    let mut icmp_pkt: Vec<u8> = match icmp_type {
+        133 => {
+            let mut ra = vec![0u8; 48];
+            ra[0] = 134;
+            ra[4] = 64;
+            ra[6..8].copy_from_slice(&1800u16.to_be_bytes());
+            ra[16] = 3;
+            ra[17] = 4;
+            ra[18] = 64;
+            ra[19] = 0xC0;
+            ra[20..24].copy_from_slice(&86400u32.to_be_bytes());
+            ra[24..28].copy_from_slice(&14400u32.to_be_bytes());
+            ra[32..40].copy_from_slice(&[0xFD, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02]);
+            ra
+        }
+        135 if icmp.len() >= 24 => {
+            let target: [u8; 16] = icmp[8..24].try_into().ok()?;
+            if target != gw_ll
+                && target != [0xFD, 0x00, 0, 0x10, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2]
+            {
+                return None;
+            }
+            let mut na = vec![0u8; 32];
+            na[0] = 136;
+            na[4] = 0xE0;
+            na[8..24].copy_from_slice(&target);
+            na[24] = 2;
+            na[25] = 1;
+            na[26..32].copy_from_slice(&GATEWAY_MAC);
+            na
+        }
+        _ => return None,
+    };
+
+    let csum = icmpv6_checksum(&gw_ll, &guest_ip, &icmp_pkt);
+    icmp_pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let mut out = Vec::with_capacity(14 + 40 + icmp_pkt.len());
+    out.extend_from_slice(&guest_mac);
+    out.extend_from_slice(&GATEWAY_MAC);
+    out.extend_from_slice(&0x86DDu16.to_be_bytes());
+    out.push(0x60);
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&(icmp_pkt.len() as u16).to_be_bytes());
+    out.push(58);
+    out.push(255);
+    out.extend_from_slice(&gw_ll);
+    out.extend_from_slice(&guest_ip);
+    out.extend_from_slice(&icmp_pkt);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,5 +1278,35 @@ mod tests {
         assert_eq!(&a[8..14], &GATEWAY_MAC[..], "sender = gateway MAC");
         assert_eq!(&a[14..18], &[10, 0, 2, 2], "sender IP gateway");
         assert_eq!(&a[24..28], &[10, 0, 2, 15], "target IP guest");
+    }
+
+    #[test]
+    fn icmpv6_router_solicitation_gets_ra_reply() {
+        let handle = SlirpHandle {
+            to_stack: Default::default(),
+            from_stack: Default::default(),
+            tx_bytes: Default::default(),
+            rx_bytes: Default::default(),
+        };
+        let guest_mac = [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC];
+        let mut frame = vec![0u8; 14 + 40 + 8];
+        frame[0..6].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x02]);
+        frame[6..12].copy_from_slice(&guest_mac);
+        frame[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+        frame[14] = 0x60; // IPv6
+        frame[18..20].copy_from_slice(&8u16.to_be_bytes());
+        frame[20] = 58; // ICMPv6
+        frame[21] = 255;
+        frame[22..24].copy_from_slice(&[0xFE, 0x80]);
+        frame[37] = 1;
+        frame[38..40].copy_from_slice(&[0xFF, 0x02]);
+        frame[53] = 2;
+        frame[54] = 133; // Router Solicitation
+
+        handle.guest_transmit(frame);
+        let reply = handle.guest_receive().expect("expected ICMPv6 RA reply");
+        assert_eq!(u16::from_be_bytes([reply[12], reply[13]]), 0x86DD);
+        assert_eq!(reply[20], 58);
+        assert_eq!(reply[54], 134); // Router Advertisement
     }
 }

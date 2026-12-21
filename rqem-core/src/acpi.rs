@@ -93,21 +93,77 @@ fn build_facs() -> Vec<u8> {
     b
 }
 
+fn aml_pkg_len(body_len: usize) -> Vec<u8> {
+    // ACPI Spec §20.2.4 PkgLength encoding.
+    if body_len + 1 < 64 {
+        vec![(body_len + 1) as u8]
+    } else {
+        let total = body_len + 2;
+        vec![0x40 | ((total & 0x0F) as u8), (total >> 4) as u8]
+    }
+}
+
+fn aml_wrap(prefix: &[u8], body: &[u8]) -> Vec<u8> {
+    let len_bytes = aml_pkg_len(body.len());
+    let mut out = Vec::with_capacity(prefix.len() + len_bytes.len() + body.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&len_bytes);
+    out.extend_from_slice(body);
+    out
+}
+
+fn aml_dword(v: u32) -> [u8; 5] {
+    let b = v.to_le_bytes();
+    [0x0C, b[0], b[1], b[2], b[3]]
+}
+
+fn aml_byte(v: u8) -> Vec<u8> {
+    match v {
+        0 => vec![0x00],
+        1 => vec![0x01],
+        _ => vec![0x0A, v],
+    }
+}
+
 fn build_dsdt() -> Vec<u8> {
-    // Minimal ACPI 2.0+ DSDT with a valid AML `_S5_` shutdown package:
-    // Name(_S5_, Package(4){ 5, 5, 0, 0 }) — eliminates SeaBIOS's
-    // "parse_termlist: overrun: 37/36" warning on an empty DSDT.
-    const AML_S5: [u8; 14] = [
-        0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
-        0x12, 0x08, 0x04, // PackageOp, PkgLength=8, NumElements=4
-        0x0A, 0x05, // BytePrefix 5 (SLP_TYPa)
-        0x0A, 0x05, // BytePrefix 5 (SLP_TYPb)
-        0x00, 0x00, // Reserved ZeroOp, ZeroOp
-    ];
-    let len = 36 + AML_S5.len();
+    // 1. Name(_S5_, Package(4){ 5, 5, 0, 0 })
+    let s5_pkg = aml_wrap(&[0x12], &[0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00]);
+    let mut aml = Vec::new();
+    aml.extend_from_slice(b"\x08_S5_");
+    aml.extend_from_slice(&s5_pkg);
+
+    // 2. Scope(\_SB_) { Device(PCI0) { _HID=PNP0A03, _UID=0, _PRT={ slots 1..=6 -> GSI 10/11 } } }
+    let mut prt_body = vec![6u8]; // 6 entries (PCI devs 1..=6)
+    for dev in 1u32..=6 {
+        let gsi = if dev % 2 == 0 { 10u8 } else { 11u8 };
+        let mut ent = vec![4u8]; // Package(4): { Addr, Pin, Source=0, SourceIndex=GSI }
+        ent.extend_from_slice(&aml_dword((dev << 16) | 0xFFFF));
+        ent.push(0x00); // Pin A (0)
+        ent.push(0x00); // Source = 0 (hardwired GSI)
+        ent.extend_from_slice(&aml_byte(gsi));
+        prt_body.extend_from_slice(&aml_wrap(&[0x12], &ent));
+    }
+    let prt_pkg = aml_wrap(&[0x12], &prt_body);
+
+    let mut pci_body = Vec::new();
+    pci_body.extend_from_slice(b"PCI0");
+    pci_body.extend_from_slice(b"\x08_HID");
+    pci_body.extend_from_slice(&aml_dword(0x030A_D041)); // EISAID("PNP0A03")
+    pci_body.extend_from_slice(b"\x08_UID\x00");
+    pci_body.extend_from_slice(b"\x08_PRT");
+    pci_body.extend_from_slice(&prt_pkg);
+
+    let pci_dev = aml_wrap(&[0x5B, 0x82], &pci_body); // DeviceOp
+    let mut sb_body = Vec::new();
+    sb_body.extend_from_slice(b"_SB_");
+    sb_body.extend_from_slice(&pci_dev);
+    let sb_scope = aml_wrap(&[0x10], &sb_body); // ScopeOp
+    aml.extend_from_slice(&sb_scope);
+
+    let len = 36 + aml.len();
     let mut b = vec![0u8; len];
     write_sdt_header(&mut b, b"DSDT", len as u32, 2);
-    b[36..].copy_from_slice(&AML_S5);
+    b[36..].copy_from_slice(&aml);
     b[9] = acpi_checksum(&b);
     b
 }
@@ -165,10 +221,6 @@ fn build_spcr() -> Vec<u8> {
     b[62] = 0; // Terminal Type: VT100
     b[9] = acpi_checksum(&b);
     b
-}
-
-fn build_madt() -> Vec<u8> {
-    build_madt_with_cpus(1)
 }
 
 /// Build a MADT describing `cpu_count` enabled Local APICs (`APIC ID 0..cpu_count`).
@@ -279,9 +331,14 @@ fn loader_entry_add_checksum(file: &str, result_off: u32, start: u32, length: u3
 /// Build the complete ACPI bundle relocated at `tables_base_gpa` (for direct RAM placement)
 /// and with a QEMU `etc/table-loader` script (for SeaBIOS and EDK II `QemuFwCfgAcpiPlatform`).
 pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
+    build_acpi_bundle_with_cpus(tables_base_gpa, 1)
+}
+
+/// Build the complete ACPI bundle for `cpu_count` vCPUs relocated at `tables_base_gpa`.
+pub fn build_acpi_bundle_with_cpus(tables_base_gpa: u64, cpu_count: u8) -> AcpiBundle {
     let facs = build_facs();
     let dsdt = build_dsdt();
-    let madt = build_madt();
+    let madt = build_madt_with_cpus(cpu_count.max(1));
     let spcr = build_spcr();
 
     let align16 = |v: usize| (v + 15) & !15;
@@ -465,7 +522,12 @@ pub fn build_acpi_bundle(tables_base_gpa: u64) -> AcpiBundle {
 /// Build the relocatable (`base = 0`) ACPI blobs for `fw_cfg` (`etc/acpi/rsdp`,
 /// `etc/acpi/tables`, `etc/table-loader`).
 pub fn build_fw_cfg_acpi() -> AcpiBundle {
-    build_acpi_bundle(0)
+    build_fw_cfg_acpi_with_cpus(1)
+}
+
+/// Build the relocatable (`base = 0`) ACPI blobs for `fw_cfg` with `cpu_count` vCPUs.
+pub fn build_fw_cfg_acpi_with_cpus(cpu_count: u8) -> AcpiBundle {
+    build_acpi_bundle_with_cpus(0, cpu_count)
 }
 
 #[cfg(test)]

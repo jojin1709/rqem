@@ -154,15 +154,24 @@ impl HypervisorBackend for InterpreterBackend {
 
 /// Backend selectable by CLI name (`auto` handled by the caller).
 pub fn create_backend(kind: &str) -> Result<Box<dyn HypervisorBackend>, String> {
+    create_backend_with_cpus(kind, 1)
+}
+
+/// Backend selectable by CLI name with explicit vCPU count (`1..=16`).
+pub fn create_backend_with_cpus(
+    kind: &str,
+    cpu_count: u8,
+) -> Result<Box<dyn HypervisorBackend>, String> {
     match kind {
         "tcg" | "interp" | "interpreter" => Ok(Box::new(InterpreterBackend)),
         "whpx" => {
             #[cfg(target_os = "windows")]
             {
-                Ok(Box::new(whpx::WhpxBackend::new()?))
+                Ok(Box::new(whpx::WhpxBackend::new_with_cpus(cpu_count)?))
             }
             #[cfg(not(target_os = "windows"))]
             {
+                let _ = cpu_count;
                 Err("WHPX backend is only available on Windows".into())
             }
         }

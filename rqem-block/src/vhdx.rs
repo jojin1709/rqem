@@ -46,6 +46,7 @@ pub struct VhdxHeader {
 pub struct VhdxImage {
     file: Mutex<File>,
     pub header: VhdxHeader,
+    bat_off: u64,
     /// Full BAT entries (payload + interleaved sector bitmap entries).
     bat: Vec<u64>,
     writable: bool,
@@ -198,6 +199,7 @@ impl VhdxImage {
                 block_size,
                 chunk_ratio,
             },
+            bat_off,
             bat,
             writable,
         })
@@ -275,17 +277,34 @@ impl BlockDevice for VhdxImage {
             let in_block = guest_off % block_size;
             let take = ((block_size - in_block) as usize).min(buf.len() - done);
 
-            let entry = *self
-                .bat
-                .get(self.payload_bat_index(block_idx))
-                .ok_or_else(|| {
-                    BlockError::InvalidMetadata("vhdx BAT index out of bounds".into())
-                })?;
+            let bat_idx = self.payload_bat_index(block_idx);
+            let mut entry = *self.bat.get(bat_idx).ok_or_else(|| {
+                BlockError::InvalidMetadata("vhdx BAT index out of bounds".into())
+            })?;
             let state = entry & 0x7;
             if state != PAYLOAD_BLOCK_FULLY_PRESENT {
-                return Err(BlockError::UnsupportedFeature(
-                    "write to unallocated VHDX dynamic block (read-only for sparse VHDX)",
-                ));
+                let file_len = f.metadata()?.len();
+                let new_off = file_len
+                    .checked_add(0xF_FFFF)
+                    .map(|v| v & !0xF_FFFF)
+                    .ok_or_else(|| {
+                        BlockError::InvalidMetadata("vhdx allocation offset overflow".into())
+                    })?;
+                let new_end = new_off.checked_add(block_size).ok_or_else(|| {
+                    BlockError::InvalidMetadata("vhdx allocation end overflow".into())
+                })?;
+                f.set_len(new_end)?;
+                let new_entry = ((new_off >> 20) << 20) | PAYLOAD_BLOCK_FULLY_PRESENT;
+                let bat_entry_off =
+                    self.bat_off
+                        .checked_add((bat_idx as u64) * 8)
+                        .ok_or_else(|| {
+                            BlockError::InvalidMetadata("vhdx BAT entry offset overflow".into())
+                        })?;
+                f.seek(SeekFrom::Start(bat_entry_off))?;
+                f.write_all(&new_entry.to_le_bytes())?;
+                self.bat[bat_idx] = new_entry;
+                entry = new_entry;
             }
             let phys = ((entry >> 20) << 20)
                 .checked_add(in_block)
@@ -301,5 +320,81 @@ impl BlockDevice for VhdxImage {
         let f = self.file.lock().unwrap();
         f.sync_data()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn vhdx_dynamic_allocate_write_and_reopen() {
+        let path = std::env::temp_dir().join("rqem_vhdx_dyn_test.vhdx");
+        let _ = std::fs::remove_file(&path);
+
+        let block_size = 1024 * 1024u32; // 1 MiB
+        let virtual_size = 4 * 1024 * 1024u64; // 4 MiB (4 blocks)
+        let bat_off = 0x30_0000u64; // 3 MiB
+        let bat_len = 0x10_0000u64; // 1 MiB
+        let meta_off = 0x20_0000u64; // 2 MiB
+        let meta_len = 0x10_0000u64; // 1 MiB
+
+        let mut img = vec![0u8; 0x40_0000]; // 4 MiB initial file
+                                            // File type signature "vhdxfile"
+        img[0..8].copy_from_slice(b"vhdxfile");
+        // Region Table at 0x30000 ("regi", entry_count = 2)
+        let rt = 0x30000usize;
+        img[rt..rt + 4].copy_from_slice(b"regi");
+        img[rt + 8..rt + 12].copy_from_slice(&2u32.to_le_bytes());
+        // Entry 0: BAT
+        img[rt + 16..rt + 32].copy_from_slice(&GUID_BAT);
+        img[rt + 32..rt + 40].copy_from_slice(&bat_off.to_le_bytes());
+        img[rt + 40..rt + 44].copy_from_slice(&(bat_len as u32).to_le_bytes());
+        // Entry 1: Metadata
+        img[rt + 48..rt + 64].copy_from_slice(&GUID_METADATA);
+        img[rt + 64..rt + 72].copy_from_slice(&meta_off.to_le_bytes());
+        img[rt + 72..rt + 76].copy_from_slice(&(meta_len as u32).to_le_bytes());
+
+        // Metadata Table at 0x200000 ("metadata", entry_count = 2)
+        let mt = meta_off as usize;
+        img[mt..mt + 8].copy_from_slice(b"metadata");
+        img[mt + 10..mt + 12].copy_from_slice(&2u16.to_le_bytes());
+        // Item 0: File Parameters (block_size at meta_off + 0x1000)
+        img[mt + 32..mt + 48].copy_from_slice(&GUID_FILE_PARAMS);
+        img[mt + 48..mt + 52].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[mt + 52..mt + 56].copy_from_slice(&8u32.to_le_bytes());
+        img[mt + 0x1000..mt + 0x1004].copy_from_slice(&block_size.to_le_bytes());
+        // Item 1: Virtual Disk Size (at meta_off + 0x2000)
+        img[mt + 64..mt + 80].copy_from_slice(&GUID_VIRTUAL_DISK_SIZE);
+        img[mt + 80..mt + 84].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[mt + 84..mt + 88].copy_from_slice(&8u32.to_le_bytes());
+        img[mt + 0x2000..mt + 0x2008].copy_from_slice(&virtual_size.to_le_bytes());
+
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&img).unwrap();
+        }
+
+        {
+            let mut dev = VhdxImage::open(&path, true).unwrap();
+            assert_eq!(dev.size_bytes(), virtual_size);
+            // Write across block 0 -> block 1 boundary (1 MiB - 8 .. 1 MiB + 8).
+            let pattern = b"VHDX_CROSS_BLOCK";
+            dev.write_at(1024 * 1024 - 8, pattern).unwrap();
+            dev.flush().unwrap();
+        }
+
+        let dev = VhdxImage::open(&path, false).unwrap();
+        let mut out = [0u8; 16];
+        dev.read_at(1024 * 1024 - 8, &mut out).unwrap();
+        assert_eq!(&out, b"VHDX_CROSS_BLOCK");
+        // Unallocated block 2 still reads as zero.
+        let mut zero_buf = [0xAAu8; 64];
+        dev.read_at(2 * 1024 * 1024, &mut zero_buf).unwrap();
+        assert!(zero_buf.iter().all(|&b| b == 0));
+
+        drop(dev);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -37,16 +37,21 @@ pub struct FwCfg {
 
 impl FwCfg {
     pub fn new(ram_bytes: u64) -> Self {
+        Self::new_with_cpus(ram_bytes, 1)
+    }
+
+    pub fn new_with_cpus(ram_bytes: u64, cpu_count: u8) -> Self {
+        let cpus = cpu_count.clamp(1, 16);
         let mut items = HashMap::new();
         items.insert(FW_CFG_SIGNATURE, b"QEMU".to_vec());
         items.insert(FW_CFG_ID, 3u32.to_le_bytes().to_vec()); // traditional + DMA
         items.insert(FW_CFG_UUID, vec![0u8; 16]);
         items.insert(FW_CFG_RAM_SIZE, ram_bytes.to_le_bytes().to_vec());
         items.insert(FW_CFG_NOGRAPHIC, 0u16.to_le_bytes().to_vec());
-        items.insert(FW_CFG_NB_CPUS, 1u16.to_le_bytes().to_vec());
+        items.insert(FW_CFG_NB_CPUS, (cpus as u16).to_le_bytes().to_vec());
         items.insert(FW_CFG_IRQ0_OVERRIDE, 0u32.to_le_bytes().to_vec());
         items.insert(FW_CFG_BOOT_MENU, 0u16.to_le_bytes().to_vec());
-        items.insert(FW_CFG_MAX_CPUS, 1u16.to_le_bytes().to_vec());
+        items.insert(FW_CFG_MAX_CPUS, (cpus as u16).to_le_bytes().to_vec());
 
         // Build `etc/e820` (20-byte entries: u64 addr, u64 size, u32 type).
         // EDK II PlatformGetLowMemoryCB reads the BaseAddr == 0 RAM entry to
@@ -57,7 +62,7 @@ impl FwCfg {
         e820_bytes.extend_from_slice(&below_4g.to_le_bytes());
         e820_bytes.extend_from_slice(&1u32.to_le_bytes());
 
-        let acpi = rqem_core::acpi::build_fw_cfg_acpi();
+        let acpi = rqem_core::acpi::build_fw_cfg_acpi_with_cpus(cpus);
         let files: &[(u16, &str, Vec<u8>)] = &[
             (FW_CFG_ETC_E820, "etc/e820", e820_bytes),
             (FW_CFG_ETC_ACPI_RSDP, "etc/acpi/rsdp", acpi.rsdp),
