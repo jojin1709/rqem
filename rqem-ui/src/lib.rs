@@ -518,6 +518,8 @@ struct RqemApp {
     snap_feedback: Option<String>,
     show_about: bool,
     show_new_vm: bool,
+    show_sidebar_running: bool,
+    show_hw_running: bool,
     new_vm_draft: VmProfile,
     vm_search: String,
     update_status: UpdateStatus,
@@ -569,6 +571,8 @@ impl RqemApp {
                 snap_feedback: None,
                 show_about: false,
                 show_new_vm: false,
+                show_sidebar_running: false,
+                show_hw_running: false,
                 new_vm_draft: VmProfile {
                     name: "New VM".to_string(),
                     badge: "VM",
@@ -644,6 +648,8 @@ impl RqemApp {
                 snap_feedback: None,
                 show_about: false,
                 show_new_vm: false,
+                show_sidebar_running: false,
+                show_hw_running: false,
                 new_vm_draft: VmProfile {
                     name: "New VM".to_string(),
                     badge: "VM",
@@ -981,14 +987,18 @@ impl eframe::App for RqemApp {
 
         // Launcher keyboard shortcuts when not typing in a text field.
         if !self.direct_only && !ctx.wants_keyboard_input() {
-            let (open_s, clone_s, del_s) = ctx.input(|i| {
+            let (open_s, clone_s, del_s, f11_s) = ctx.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::S),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::O),
                     i.key_pressed(egui::Key::Delete),
+                    i.key_pressed(egui::Key::F11),
                 )
             });
-            if open_s {
+            if f11_s {
+                let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+            } else if open_s {
                 self.open_settings(SettingsTab::General);
             } else if clone_s && self.power == PowerState::PoweredOff {
                 self.clone_vm(self.selected);
@@ -1115,11 +1125,35 @@ impl eframe::App for RqemApp {
                         inject_key_set2(&self.res.ps2, &[0xE0, 0xF0, 0x71, 0xF0, 0x11, 0xF0, 0x14]);
                     }
                     if ui
-                        .add(egui::Button::new("Fullscreen").rounding(Rounding::same(6.0)))
+                        .add(egui::Button::new("Fullscreen (F11)").rounding(Rounding::same(6.0)))
                         .clicked()
                     {
                         let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+                    }
+                    if self.power == PowerState::Running {
+                        let sb_lbl = if self.show_sidebar_running {
+                            "Hide Sidebar"
+                        } else {
+                            "Show Sidebar"
+                        };
+                        if ui
+                            .add(egui::Button::new(sb_lbl).rounding(Rounding::same(6.0)))
+                            .clicked()
+                        {
+                            self.show_sidebar_running = !self.show_sidebar_running;
+                        }
+                        let hw_lbl = if self.show_hw_running {
+                            "Hide Config"
+                        } else {
+                            "Config"
+                        };
+                        if ui
+                            .add(egui::Button::new(hw_lbl).rounding(Rounding::same(6.0)))
+                            .clicked()
+                        {
+                            self.show_hw_running = !self.show_hw_running;
+                        }
                     }
                 });
             });
@@ -1162,220 +1196,229 @@ impl eframe::App for RqemApp {
                 });
             });
 
-        // Left Sidebar (Virtual Machines)
-        egui::SidePanel::left("sidebar")
-            .exact_width(240.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(0x14, 0x17, 0x1D))
-                    .inner_margin(egui::Margin::symmetric(12.0, 14.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x2A, 0x34))),
-            )
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("VIRTUAL MACHINES")
-                        .size(11.0)
-                        .strong()
-                        .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
-                );
-                ui.add_space(6.0);
-                if self.profiles.len() > 1 {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vm_search)
-                            .hint_text("Filter VMs...")
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.add_space(6.0);
-                }
-
-                let mut pending_settings: Option<usize> = None;
-                let mut pending_clone: Option<usize> = None;
-                let mut pending_remove: Option<usize> = None;
-                let mut pending_start: Option<usize> = None;
-                let mut pending_stop = false;
-                let mut pending_sort = false;
-                let q = self.vm_search.trim().to_ascii_lowercase();
-                let total_vms = self.profiles.len();
-
-                for i in 0..total_vms {
-                    if !q.is_empty() && !self.profiles[i].name.to_ascii_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let is_sel = i == self.selected;
-                    let fill = if is_sel {
-                        Color32::from_rgb(0x20, 0x2C, 0x3E)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let stroke = if is_sel {
-                        Stroke::new(1.0_f32, Color32::from_rgb(0x32, 0x48, 0x68))
-                    } else {
-                        Stroke::NONE
-                    };
-                    let resp = egui::Frame::none()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 9.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                egui::Frame::none()
-                                    .fill(Color32::from_rgb(0x27, 0x2D, 0x38))
-                                    .rounding(Rounding::same(6.0))
-                                    .inner_margin(egui::Margin::symmetric(6.0, 5.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(self.profiles[i].badge)
-                                                .size(10.0)
-                                                .strong()
-                                                .color(Color32::from_rgb(0xE8, 0x6A, 0x2C)),
-                                        );
-                                    });
-                                ui.add_space(4.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&self.profiles[i].name)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(Color32::from_rgb(0xEE, 0xF2, 0xF7)),
-                                    );
-                                    let sub = if is_sel && self.power == PowerState::Running {
-                                        "Running"
-                                    } else {
-                                        self.profiles[i].status_hint()
-                                    };
-                                    ui.label(
-                                        RichText::new(sub)
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
-                                    );
-                                });
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-
-                    if resp.clicked() && self.power == PowerState::PoweredOff {
-                        self.selected = i;
-                    }
-                    if resp.secondary_clicked() && self.power == PowerState::PoweredOff {
-                        self.selected = i;
-                    }
-                    let vm_disk = self.profiles[i].disk.clone();
-                    let vm_iso = self.profiles[i].cdrom.clone();
-                    let is_off = self.power == PowerState::PoweredOff;
-                    resp.context_menu(|ui| {
-                        ui.set_min_width(190.0);
-                        if ui.button("Settings...          Ctrl+S").clicked() {
-                            pending_settings = Some(i);
-                            ui.close_menu();
-                        }
-                        if ui
-                            .add_enabled(is_off, egui::Button::new("Clone...             Ctrl+O"))
-                            .clicked()
-                        {
-                            pending_clone = Some(i);
-                            ui.close_menu();
-                        }
-                        if ui
-                            .add_enabled(
-                                is_off && total_vms > 1,
-                                egui::Button::new("Remove...            Del"),
-                            )
-                            .on_disabled_hover_text("Keep at least one VM profile")
-                            .clicked()
-                        {
-                            pending_remove = Some(i);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(is_off, egui::Button::new("Start (Power On)"))
-                            .clicked()
-                        {
-                            pending_start = Some(i);
-                            ui.close_menu();
-                        }
-                        if ui
-                            .add_enabled(!is_off && is_sel, egui::Button::new("Stop"))
-                            .clicked()
-                        {
-                            pending_stop = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                vm_disk.is_some(),
-                                egui::Button::new("Show Disk in Explorer"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(p) = &vm_disk {
-                                show_in_explorer(p);
-                            }
-                            ui.close_menu();
-                        }
-                        if ui
-                            .add_enabled(
-                                vm_iso.is_some(),
-                                egui::Button::new("Show ISO in Explorer"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(p) = &vm_iso {
-                                show_in_explorer(p);
-                            }
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(total_vms > 1, egui::Button::new("Sort VMs (A-Z)"))
-                            .clicked()
-                        {
-                            pending_sort = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-
-                if let Some(i) = pending_settings {
-                    self.selected = i;
-                    self.open_settings(SettingsTab::General);
-                }
-                if let Some(i) = pending_clone {
-                    self.clone_vm(i);
-                }
-                if let Some(i) = pending_remove {
-                    self.remove_vm(i);
-                }
-                if let Some(i) = pending_start {
-                    self.selected = i;
-                    self.power_on();
-                }
-                if pending_stop {
-                    self.stop_running_vm();
-                }
-                if pending_sort {
-                    self.sort_vms();
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let count_txt = if self.profiles.len() == 1 {
-                        "1 VM · Right-click for menu".to_string()
-                    } else {
-                        format!("{} VMs · Right-click for menu", self.profiles.len())
-                    };
+        // Left Sidebar (Virtual Machines) — auto-hidden when VM is running unless toggled on.
+        let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let show_sidebar =
+            (self.power == PowerState::PoweredOff && !is_fullscreen) || self.show_sidebar_running;
+        if show_sidebar {
+            egui::SidePanel::left("sidebar")
+                .exact_width(240.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(0x14, 0x17, 0x1D))
+                        .inner_margin(egui::Margin::symmetric(12.0, 14.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x2A, 0x34))),
+                )
+                .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(count_txt)
+                        RichText::new("VIRTUAL MACHINES")
                             .size(11.0)
+                            .strong()
                             .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
                     );
+                    ui.add_space(6.0);
+                    if self.profiles.len() > 1 {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.vm_search)
+                                .hint_text("Filter VMs...")
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
+                    }
+
+                    let mut pending_settings: Option<usize> = None;
+                    let mut pending_clone: Option<usize> = None;
+                    let mut pending_remove: Option<usize> = None;
+                    let mut pending_start: Option<usize> = None;
+                    let mut pending_stop = false;
+                    let mut pending_sort = false;
+                    let q = self.vm_search.trim().to_ascii_lowercase();
+                    let total_vms = self.profiles.len();
+
+                    for i in 0..total_vms {
+                        if !q.is_empty() && !self.profiles[i].name.to_ascii_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        let is_sel = i == self.selected;
+                        let fill = if is_sel {
+                            Color32::from_rgb(0x20, 0x2C, 0x3E)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if is_sel {
+                            Stroke::new(1.0_f32, Color32::from_rgb(0x32, 0x48, 0x68))
+                        } else {
+                            Stroke::NONE
+                        };
+                        let resp = egui::Frame::none()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(0x27, 0x2D, 0x38))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(self.profiles[i].badge)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(0xE8, 0x6A, 0x2C)),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(&self.profiles[i].name)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(0xEE, 0xF2, 0xF7)),
+                                        );
+                                        let sub = if is_sel && self.power == PowerState::Running {
+                                            "Running"
+                                        } else {
+                                            self.profiles[i].status_hint()
+                                        };
+                                        ui.label(
+                                            RichText::new(sub)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(0x8B, 0x94, 0x9E)),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+
+                        if resp.clicked() && self.power == PowerState::PoweredOff {
+                            self.selected = i;
+                        }
+                        if resp.secondary_clicked() && self.power == PowerState::PoweredOff {
+                            self.selected = i;
+                        }
+                        let vm_disk = self.profiles[i].disk.clone();
+                        let vm_iso = self.profiles[i].cdrom.clone();
+                        let is_off = self.power == PowerState::PoweredOff;
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(190.0);
+                            if ui.button("Settings...          Ctrl+S").clicked() {
+                                pending_settings = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    is_off,
+                                    egui::Button::new("Clone...             Ctrl+O"),
+                                )
+                                .clicked()
+                            {
+                                pending_clone = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    is_off && total_vms > 1,
+                                    egui::Button::new("Remove...            Del"),
+                                )
+                                .on_disabled_hover_text("Keep at least one VM profile")
+                                .clicked()
+                            {
+                                pending_remove = Some(i);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(is_off, egui::Button::new("Start (Power On)"))
+                                .clicked()
+                            {
+                                pending_start = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(!is_off && is_sel, egui::Button::new("Stop"))
+                                .clicked()
+                            {
+                                pending_stop = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    vm_disk.is_some(),
+                                    egui::Button::new("Show Disk in Explorer"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(p) = &vm_disk {
+                                    show_in_explorer(p);
+                                }
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    vm_iso.is_some(),
+                                    egui::Button::new("Show ISO in Explorer"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(p) = &vm_iso {
+                                    show_in_explorer(p);
+                                }
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(total_vms > 1, egui::Button::new("Sort VMs (A-Z)"))
+                                .clicked()
+                            {
+                                pending_sort = true;
+                                ui.close_menu();
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    if let Some(i) = pending_settings {
+                        self.selected = i;
+                        self.open_settings(SettingsTab::General);
+                    }
+                    if let Some(i) = pending_clone {
+                        self.clone_vm(i);
+                    }
+                    if let Some(i) = pending_remove {
+                        self.remove_vm(i);
+                    }
+                    if let Some(i) = pending_start {
+                        self.selected = i;
+                        self.power_on();
+                    }
+                    if pending_stop {
+                        self.stop_running_vm();
+                    }
+                    if pending_sort {
+                        self.sort_vms();
+                    }
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        let count_txt = if self.profiles.len() == 1 {
+                            "1 VM · Right-click for menu".to_string()
+                        } else {
+                            format!("{} VMs · Right-click for menu", self.profiles.len())
+                        };
+                        ui.label(
+                            RichText::new(count_txt)
+                                .size(11.0)
+                                .color(Color32::from_rgb(0x7D, 0x85, 0x90)),
+                        );
+                    });
                 });
-            });
+        }
 
         // Main Content Area
         egui::CentralPanel::default()
@@ -1453,12 +1496,21 @@ impl eframe::App for RqemApp {
 
                 // Preview / Live Guest Display Stage
                 let avail_w = ui.available_width();
+                let show_hw = self.power == PowerState::PoweredOff || self.show_hw_running;
                 let preview_h = if self.power == PowerState::Running {
-                    (ui.available_height() - 260.0).max(240.0)
+                    if show_hw {
+                        (ui.available_height() - 260.0).max(260.0)
+                    } else {
+                        ui.available_height().max(320.0)
+                    }
                 } else {
                     210.0
                 };
-                let preview_w = (avail_w * 0.72).max(420.0).min(avail_w);
+                let preview_w = if self.power == PowerState::Running && !show_hw {
+                    avail_w
+                } else {
+                    (avail_w * 0.72).max(420.0).min(avail_w)
+                };
                 ui.vertical_centered(|ui| {
                     egui::Frame::none()
                         .fill(Color32::from_rgb(0x0B, 0x0D, 0x11))
@@ -1503,197 +1555,207 @@ impl eframe::App for RqemApp {
                         });
                 });
 
-                ui.add_space(20.0);
+                if show_hw {
+                    ui.add_space(20.0);
 
-                // Hardware Configuration Section
-                ui.label(
-                    RichText::new("Hardware Configuration")
-                        .size(15.0)
-                        .strong()
-                        .color(Color32::from_rgb(0xE6, 0xEA, 0xF0)),
-                );
-                ui.add_space(8.0);
+                    // Hardware Configuration Section
+                    ui.label(
+                        RichText::new("Hardware Configuration")
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(0xE6, 0xEA, 0xF0)),
+                    );
+                    ui.add_space(8.0);
 
-                let locked = self.power == PowerState::Running;
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(0x1D, 0x20, 0x27))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2B, 0x30, 0x3C)))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let row_sep = |ui: &mut egui::Ui| {
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                        };
+                    let locked = self.power == PowerState::Running;
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(0x1D, 0x20, 0x27))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2B, 0x30, 0x3C)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let row_sep = |ui: &mut egui::Ui| {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            };
 
-                        // 1. System Memory
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("System Memory").size(13.0).strong());
+                            // 1. System Memory
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
+                                    ui.label(RichText::new("System Memory").size(13.0).strong());
+                                });
+                                let cur_ram = self.profiles[self.selected].memory_mib;
+                                ui.label(
+                                    RichText::new(format!("{cur_ram} MB"))
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(0x9A, 0xA2, 0xAE)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        for &mib in [4096u64, 2048, 1024, 512].iter() {
+                                            let active = cur_ram == mib;
+                                            let btn = egui::Button::new(
+                                                RichText::new(format!("{mib} MB"))
+                                                    .size(12.0)
+                                                    .color(if active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_rgb(0xC9, 0xD1, 0xD9)
+                                                    }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgb(0x25, 0x63, 0xEB)
+                                            } else {
+                                                Color32::from_rgb(0x27, 0x2B, 0x36)
+                                            });
+                                            if ui.add_enabled(!locked, btn).clicked() {
+                                                self.profiles[self.selected].memory_mib = mib;
+                                            }
+                                        }
+                                    },
+                                );
                             });
-                            let cur_ram = self.profiles[self.selected].memory_mib;
-                            ui.label(
-                                RichText::new(format!("{cur_ram} MB"))
+                            row_sep(ui);
+
+                            // 2. Boot Disk
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
+                                    ui.label(RichText::new("Boot Disk").size(13.0).strong());
+                                });
+                                let disk_txt = basename(
+                                    &self.profiles[self.selected].disk,
+                                    "No disk selected — drag & drop or browse",
+                                );
+                                ui.label(RichText::new(disk_txt).size(13.0).color(
+                                    if self.profiles[self.selected].disk.is_some() {
+                                        Color32::from_rgb(0xE6, 0xEA, 0xF0)
+                                    } else {
+                                        Color32::from_rgb(0x8B, 0x94, 0x9E)
+                                    },
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(!locked, egui::Button::new("Browse..."))
+                                            .clicked()
+                                        {
+                                            self.pick_disk();
+                                        }
+                                        if self.profiles[self.selected].disk.is_some()
+                                            && ui
+                                                .add_enabled(!locked, egui::Button::new("Clear"))
+                                                .clicked()
+                                        {
+                                            self.profiles[self.selected].disk = None;
+                                        }
+                                    },
+                                );
+                            });
+                            row_sep(ui);
+
+                            // 3. CD/DVD Drive
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
+                                    ui.label(
+                                        RichText::new("CD/DVD Drive (.iso)").size(13.0).strong(),
+                                    );
+                                });
+                                let iso_txt = basename(
+                                    &self.profiles[self.selected].cdrom,
+                                    "No ISO image loaded",
+                                );
+                                ui.label(RichText::new(iso_txt).size(13.0).color(
+                                    if self.profiles[self.selected].cdrom.is_some() {
+                                        Color32::from_rgb(0xE6, 0xEA, 0xF0)
+                                    } else {
+                                        Color32::from_rgb(0x8B, 0x94, 0x9E)
+                                    },
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(!locked, egui::Button::new("Browse..."))
+                                            .clicked()
+                                        {
+                                            self.pick_cdrom();
+                                        }
+                                        if self.profiles[self.selected].cdrom.is_some()
+                                            && ui
+                                                .add_enabled(!locked, egui::Button::new("Clear"))
+                                                .clicked()
+                                        {
+                                            self.profiles[self.selected].cdrom = None;
+                                        }
+                                    },
+                                );
+                            });
+                            row_sep(ui);
+
+                            // 4. Network Adapter
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
+                                    ui.label(RichText::new("Network Adapter").size(13.0).strong());
+                                });
+                                let net_on = self.profiles[self.selected].net;
+                                ui.label(
+                                    RichText::new(if net_on {
+                                        "VirtIO Network (NAT) — Connected"
+                                    } else {
+                                        "Disabled"
+                                    })
                                     .size(13.0)
                                     .color(Color32::from_rgb(0x9A, 0xA2, 0xAE)),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    for &mib in [4096u64, 2048, 1024, 512].iter() {
-                                        let active = cur_ram == mib;
-                                        let btn = egui::Button::new(
-                                            RichText::new(format!("{mib} MB")).size(12.0).color(
-                                                if active {
-                                                    Color32::WHITE
-                                                } else {
-                                                    Color32::from_rgb(0xC9, 0xD1, 0xD9)
-                                                },
-                                            ),
-                                        )
-                                        .fill(if active {
-                                            Color32::from_rgb(0x25, 0x63, 0xEB)
-                                        } else {
-                                            Color32::from_rgb(0x27, 0x2B, 0x36)
-                                        });
-                                        if ui.add_enabled(!locked, btn).clicked() {
-                                            self.profiles[self.selected].memory_mib = mib;
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let label = if net_on { "Disable" } else { "Enable" };
+                                        if ui
+                                            .add_enabled(!locked, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            self.profiles[self.selected].net = !net_on;
                                         }
-                                    }
-                                },
-                            );
-                        });
-                        row_sep(ui);
-
-                        // 2. Boot Disk
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("Boot Disk").size(13.0).strong());
+                                    },
+                                );
                             });
-                            let disk_txt = basename(
-                                &self.profiles[self.selected].disk,
-                                "No disk selected — drag & drop or browse",
-                            );
-                            ui.label(RichText::new(disk_txt).size(13.0).color(
-                                if self.profiles[self.selected].disk.is_some() {
-                                    Color32::from_rgb(0xE6, 0xEA, 0xF0)
-                                } else {
-                                    Color32::from_rgb(0x8B, 0x94, 0x9E)
-                                },
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(!locked, egui::Button::new("Browse..."))
-                                        .clicked()
-                                    {
-                                        self.pick_disk();
-                                    }
-                                    if self.profiles[self.selected].disk.is_some()
-                                        && ui
-                                            .add_enabled(!locked, egui::Button::new("Clear"))
+                            row_sep(ui);
+
+                            // 5. Audio Device
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
+                                    ui.label(RichText::new("Audio Device").size(13.0).strong());
+                                });
+                                let aud_on = self.profiles[self.selected].audio;
+                                ui.label(
+                                    RichText::new(if aud_on {
+                                        "Intel AC97 Audio — Enabled"
+                                    } else {
+                                        "Disabled"
+                                    })
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(0x9A, 0xA2, 0xAE)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let label = if aud_on { "Disable" } else { "Enable" };
+                                        if ui
+                                            .add_enabled(!locked, egui::Button::new(label))
                                             .clicked()
-                                    {
-                                        self.profiles[self.selected].disk = None;
-                                    }
-                                },
-                            );
-                        });
-                        row_sep(ui);
-
-                        // 3. CD/DVD Drive
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("CD/DVD Drive (.iso)").size(13.0).strong());
+                                        {
+                                            self.profiles[self.selected].audio = !aud_on;
+                                        }
+                                    },
+                                );
                             });
-                            let iso_txt = basename(
-                                &self.profiles[self.selected].cdrom,
-                                "No ISO image loaded",
-                            );
-                            ui.label(RichText::new(iso_txt).size(13.0).color(
-                                if self.profiles[self.selected].cdrom.is_some() {
-                                    Color32::from_rgb(0xE6, 0xEA, 0xF0)
-                                } else {
-                                    Color32::from_rgb(0x8B, 0x94, 0x9E)
-                                },
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(!locked, egui::Button::new("Browse..."))
-                                        .clicked()
-                                    {
-                                        self.pick_cdrom();
-                                    }
-                                    if self.profiles[self.selected].cdrom.is_some()
-                                        && ui
-                                            .add_enabled(!locked, egui::Button::new("Clear"))
-                                            .clicked()
-                                    {
-                                        self.profiles[self.selected].cdrom = None;
-                                    }
-                                },
-                            );
                         });
-                        row_sep(ui);
-
-                        // 4. Network Adapter
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("Network Adapter").size(13.0).strong());
-                            });
-                            let net_on = self.profiles[self.selected].net;
-                            ui.label(
-                                RichText::new(if net_on {
-                                    "VirtIO Network (NAT) — Connected"
-                                } else {
-                                    "Disabled"
-                                })
-                                .size(13.0)
-                                .color(Color32::from_rgb(0x9A, 0xA2, 0xAE)),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let label = if net_on { "Disable" } else { "Enable" };
-                                    if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
-                                        self.profiles[self.selected].net = !net_on;
-                                    }
-                                },
-                            );
-                        });
-                        row_sep(ui);
-
-                        // 5. Audio Device
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(170.0, 26.0), |ui| {
-                                ui.label(RichText::new("Audio Device").size(13.0).strong());
-                            });
-                            let aud_on = self.profiles[self.selected].audio;
-                            ui.label(
-                                RichText::new(if aud_on {
-                                    "Intel AC97 Audio — Enabled"
-                                } else {
-                                    "Disabled"
-                                })
-                                .size(13.0)
-                                .color(Color32::from_rgb(0x9A, 0xA2, 0xAE)),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let label = if aud_on { "Disable" } else { "Enable" };
-                                    if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
-                                        self.profiles[self.selected].audio = !aud_on;
-                                    }
-                                },
-                            );
-                        });
-                    });
+                }
             });
 
         // Poll background update check result if running.
